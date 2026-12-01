@@ -1259,7 +1259,16 @@ z80_strobe_window_t z80_write_window(const z80* const z) {
 
 // executes the next instruction in memory + handles interrupts
 // Forced inline: the per-step call overhead is measurable on the CPC's 1 us loop.
+// The spelling differs by compiler: the C99 inline form draws Clang 23's
+// -Wstatic-in-inline (a C2y-extension warning, fatal only under -Werror)
+// for calling the file-static helpers below, while always_inline wants the
+// inline keyword, so each compiler gets the form it accepts warning-free.
+// The generated code is the same either way (always_inline decides the inlining).
+#if defined(__clang__)
+__attribute__((always_inline)) void z80_step(z80* const z) {
+#else
 __attribute__((always_inline)) inline void z80_step(z80* const z) {
+#endif
   z->int_accept = Z80_ACCEPT_ALL;
   z->flags_written = 0;
   z->ld_a_ir_late_pv = 0;
