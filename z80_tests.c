@@ -3445,6 +3445,129 @@ static int check_wait_stretch_table(void) {
   return r;
 }
 
+// The clear WAIT sample slot each bus-cycle kind samples at, seen live
+// inside the bus callbacks the same way the board sees it: bus_cycle_start
+// is the cycle's first T and wait_sample_t its clear sample slot. With no
+// WAIT mask asserted the offsets are M1, operand and data cycles at start
+// + 1 and port cycles at start + 2 (the acknowledge's start + 3 rides on
+// the acknowledge sighting checks above). The board stamps its free sample
+// from these slots, so every kind is pinned here: moving any sample moves
+// the board's stamp with it.
+static z80_read_kind_t sample_kinds[8];
+static unsigned long sample_buses[8];
+static unsigned long sample_slots[8];
+static int sample_count;
+static unsigned long sample_port_bus;
+static unsigned long sample_port_slot;
+static int sample_port_count;
+
+static uint8_t record_sample_rb(void* userdata, uint16_t addr, z80_read_kind_t kind) {
+  z80* const z = (z80*)userdata;
+  if (sample_count < 8) {
+    sample_kinds[sample_count] = kind;
+    sample_buses[sample_count] = z->bus_cycle_start;
+    sample_slots[sample_count] = z->wait_sample_t;
+    sample_count += 1;
+  }
+  return memory[addr];
+}
+
+static void record_sample_wb(void* userdata, uint16_t addr, uint8_t val) {
+  z80* const z = (z80*)userdata;
+  if (sample_count < 8) {
+    sample_kinds[sample_count] = Z80_READ_DATA;
+    sample_buses[sample_count] = z->bus_cycle_start;
+    sample_slots[sample_count] = z->wait_sample_t;
+    sample_count += 1;
+  }
+  memory[addr] = val;
+}
+
+static uint8_t record_sample_in(z80* const z, uint16_t port) {
+  (void)port;
+  sample_port_bus = z->bus_cycle_start;
+  sample_port_slot = z->wait_sample_t;
+  sample_port_count += 1;
+  return 0xFF;
+}
+
+static void record_sample_out(z80* const z, uint16_t port, uint8_t val) {
+  (void)port;
+  (void)val;
+  sample_port_bus = z->bus_cycle_start;
+  sample_port_slot = z->wait_sample_t;
+  sample_port_count += 1;
+}
+
+static int check_sample_slots_case(const char* name, const uint8_t* prog, int len,
+    const z80_read_kind_t* exp_kinds, const unsigned long* exp_offsets, int exp_reads,
+    int exp_ports, unsigned long exp_port_offset) {
+  z80 z;
+  z80_init(&z);
+  z.read_byte = record_sample_rb;
+  z.write_byte = record_sample_wb;
+  z.port_in = record_sample_in;
+  z.port_out = record_sample_out;
+  z.userdata = &z;
+  memset(memory, 0, MEMORY_SIZE);
+  memcpy(memory, prog, (size_t)len);
+  memory[0x1234] = 0xA5;
+  z.pc = 0;
+  z.a = 0x5A;
+  sample_count = 0;
+  sample_port_count = 0;
+  z80_step(&z);
+  int r = 0;
+  if (sample_count != exp_reads) {
+    printf("*** ERROR %s: %d memory cycles (expected %d)\n", name, sample_count, exp_reads);
+    return 1;
+  }
+  for (int i = 0; i < exp_reads; i++) {
+    if (sample_kinds[i] != exp_kinds[i] || sample_slots[i] - sample_buses[i] != exp_offsets[i]) {
+      printf("*** ERROR %s cycle %d: kind %d sample %lu start %lu (expected kind %d offset %lu)\n",
+          name, i, (int)sample_kinds[i], sample_slots[i], sample_buses[i],
+          (int)exp_kinds[i], exp_offsets[i]);
+      r = 1;
+    }
+  }
+  if (sample_port_count != exp_ports) {
+    printf("*** ERROR %s: %d port cycles (expected %d)\n", name, sample_port_count, exp_ports);
+    return 1;
+  }
+  if (exp_ports == 1 && sample_port_slot - sample_port_bus != exp_port_offset) {
+    printf("*** ERROR %s port: sample %lu start %lu (expected offset %lu)\n",
+        name, sample_port_slot, sample_port_bus, exp_port_offset);
+    r = 1;
+  }
+  return r;
+}
+
+static int check_bus_sample_slots(void) {
+  static const uint8_t nop[] = {0x00};
+  static const z80_read_kind_t nop_kinds[] = {Z80_READ_M1};
+  static const unsigned long nop_offs[] = {1};
+  static const uint8_t ld_a[] = {0x3A, 0x34, 0x12};
+  static const z80_read_kind_t ld_a_kinds[] = {Z80_READ_M1, Z80_READ_OPERAND, Z80_READ_OPERAND,
+      Z80_READ_DATA};
+  static const unsigned long ld_a_offs[] = {1, 1, 1, 1};
+  static const uint8_t ld_m[] = {0x32, 0x34, 0x12};
+  static const z80_read_kind_t ld_m_kinds[] = {Z80_READ_M1, Z80_READ_OPERAND, Z80_READ_OPERAND,
+      Z80_READ_DATA};
+  static const unsigned long ld_m_offs[] = {1, 1, 1, 1};
+  static const uint8_t in_a[] = {0xDB, 0x12};
+  static const z80_read_kind_t in_a_kinds[] = {Z80_READ_M1, Z80_READ_OPERAND};
+  static const unsigned long in_a_offs[] = {1, 1};
+  static const uint8_t out_a[] = {0xD3, 0x12};
+  int r = 0;
+  r += check_sample_slots_case("sample nop", nop, 1, nop_kinds, nop_offs, 1, 0, 0);
+  r += check_sample_slots_case("sample ld a,(nn)", ld_a, 3, ld_a_kinds, ld_a_offs, 4, 0, 0);
+  r += check_sample_slots_case("sample ld (nn),a", ld_m, 3, ld_m_kinds, ld_m_offs, 4, 0, 0);
+  r += check_sample_slots_case("sample in a,(n)", in_a, 2, in_a_kinds, in_a_offs, 2, 1, 2);
+  r += check_sample_slots_case("sample out (n),a", out_a, 2, in_a_kinds, in_a_offs, 2, 1, 2);
+  printf("*** bus sample slots test: %s\n", r == 0 ? "OK" : "FAILED");
+  return r;
+}
+
 static int run_cyc_source_test(void) {
   memory = malloc(MEMORY_SIZE);
   if (memory == NULL) {
@@ -3485,6 +3608,7 @@ static int run_cyc_source_test(void) {
   }
   r += check_wait_mask_no_free_phase();
   r += check_wait_stretch_table();
+  r += check_bus_sample_slots();
   printf("*** cyc source test: %s\n", r == 0 ? "OK" : "FAILED");
   free(memory);
   return r != 0;
