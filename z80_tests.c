@@ -4796,8 +4796,9 @@ static void init_refresh_cpu(z80* const z) {
 // The recorded stream counts the refresh counter up by one per M1, with I
 // on the high byte and bit 7 kept: one call per M1 starting at the entry
 // counter, each stamped at the M1's own start with its own clear sample
-// slot one T past it (mask 0 stretches nothing).
-static int check_refresh_stream(const char* name, int want_calls, uint8_t start_r) {
+// slot (one T past it for a fetch with mask 0, three past for an INTA
+// cycle, whose bit set ack_mask names).
+static int check_refresh_stream(const char* name, int want_calls, uint8_t start_r, unsigned ack_mask) {
   if (refresh_count != want_calls) {
     printf("*** ERROR %s: %d refresh calls (want %d)\n", name, refresh_count, want_calls);
     return 1;
@@ -4810,9 +4811,10 @@ static int check_refresh_stream(const char* name, int want_calls, uint8_t start_
           want_addr);
       return 1;
     }
-    if (refresh_slots[i] != refresh_buses[i] + 1) {
-      printf("*** ERROR %s call %d: sample %lu start %lu (want start + 1)\n", name, i,
-          refresh_slots[i], refresh_buses[i]);
+    const unsigned long want_sample = refresh_buses[i] + ((ack_mask >> i) & 1u ? 3 : 1);
+    if (refresh_slots[i] != want_sample) {
+      printf("*** ERROR %s call %d: sample %lu start %lu (want %lu)\n", name, i,
+          refresh_slots[i], refresh_buses[i], want_sample);
       return 1;
     }
   }
@@ -4824,7 +4826,7 @@ static int check_refresh_plain(void) {
   init_refresh_cpu(&z);
   memory[0x0000] = 0x00; // NOP
   z80_step(&z);
-  int r = check_refresh_stream("plain nop", 1, 0x85);
+  int r = check_refresh_stream("plain nop", 1, 0x85, 0);
   if (z.r != 0x86) {
     printf("*** ERROR plain nop: r %02X (want 86)\n", z.r);
     r = 1;
@@ -4843,7 +4845,7 @@ static int check_refresh_prefix(void) {
   memory[0x0003] = 0x12;
   z80_step(&z); // DD prefix step
   z80_step(&z); // 21 step: fetch plus two operand reads
-  return check_refresh_stream("dd prefix", 2, 0x85);
+  return check_refresh_stream("dd prefix", 2, 0x85, 0);
 }
 
 static int check_refresh_ddcb(void) {
@@ -4860,7 +4862,7 @@ static int check_refresh_ddcb(void) {
   z80_step(&z); // DD
   z80_step(&z); // CB
   z80_step(&z); // tail: no M1
-  return check_refresh_stream("ddcb tail", 2, 0x85);
+  return check_refresh_stream("ddcb tail", 2, 0x85, 0);
 }
 
 static int check_refresh_halt(void) {
@@ -4878,7 +4880,7 @@ static int check_refresh_halt(void) {
     printf("*** ERROR halt: pc %04X (want 0001)\n", z.pc);
     return 1;
   }
-  return check_refresh_stream("halt", 3, 0x85);
+  return check_refresh_stream("halt", 3, 0x85, 0);
 }
 
 static int check_refresh_nmi(void) {
@@ -4887,7 +4889,7 @@ static int check_refresh_nmi(void) {
   memory[0x0000] = 0x00; // NOP
   z80_gen_nmi(&z);
   z80_step(&z); // fetch plus the NMI acknowledge
-  int r = check_refresh_stream("nmi", 2, 0x85);
+  int r = check_refresh_stream("nmi", 2, 0x85, 0);
   if (z.pc != 0x66) {
     printf("*** ERROR nmi: pc %04X (want 0066)\n", z.pc);
     r = 1;
@@ -4902,7 +4904,7 @@ static int check_refresh_im1(void) {
   z.interrupt_mode = 1;
   z80_gen_int(&z, 0xFF);
   z80_step(&z); // fetch plus the IM 1 acknowledge
-  int r = check_refresh_stream("im1", 2, 0x85);
+  int r = check_refresh_stream("im1", 2, 0x85, 0x2);
   if (z.pc != 0x38) {
     printf("*** ERROR im1: pc %04X (want 0038)\n", z.pc);
     r = 1;
@@ -4919,7 +4921,7 @@ static int check_refresh_im2(void) {
   z.interrupt_mode = 2;
   z80_gen_int(&z, 0x00);
   z80_step(&z); // fetch plus the IM 2 acknowledge (the two vector reads add no call)
-  int r = check_refresh_stream("im2", 2, 0x85);
+  int r = check_refresh_stream("im2", 2, 0x85, 0x2);
   if (z.pc != 0x1234) {
     printf("*** ERROR im2: pc %04X (want 1234)\n", z.pc);
     r = 1;
@@ -4941,7 +4943,7 @@ static int check_refresh_im0(void) {
     return 1;
   }
   z80_step(&z); // follow-on INTA byte (the default bus byte), executed at once
-  return check_refresh_stream("im0", 3, 0x85);
+  return check_refresh_stream("im0", 3, 0x85, 0x6);
 }
 
 static int check_refresh_stretched(void) {

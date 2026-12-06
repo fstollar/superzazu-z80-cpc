@@ -82,11 +82,14 @@ static inline bool cyc_table_now(const z80* const z) {
 // last automatic Tw. It sets the cycle start like any bus cycle but runs
 // no host callback: the acknowledged byte comes from the interrupt setup,
 // not the bus. The +3 sample is provisional until a hardware cross-check
-// settles 3rd-T versus last-Tw sampling.
-static inline void inta(z80* const z) {
+// settles 3rd-T versus last-Tw sampling. The refresh hook takes the counter
+// as it stood before the acknowledge's own increment, captured by the caller.
+static inline void inta(z80* const z, uint8_t r_before) {
   z->bus_cycle_start = z->t_counter;
   apply_sampled_waits(z, z->t_counter + 3);
   z->t_counter += 6;
+  if (z->refresh_cycle != NULL)
+    z->refresh_cycle(z->userdata, (uint16_t)((z->i << 8) | r_before));
 }
 
 static inline uint8_t rb(z80* const z, uint16_t addr) {
@@ -202,14 +205,17 @@ static inline uint8_t fetchb(z80* const z) {
     // cycle -- no PC increment. It runs no host memory callback; on the
     // table source it still adds the acknowledge overhead, on the
     // sampled-slots source the follow-on step's own span covers it.
-    inta(z);
+    inta(z, z->r);
     if (cyc_table_now(z)) z->cyc += z->timing->int_ack_im0;
     return z->im0_bus ? z->im0_bus(z, z->pc, Z80_IM0_INTA) : 0xFF;
   }
   z->bus_cycle_start = z->t_counter;
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 4;
-  return z->read_byte(z->userdata, z->pc++, Z80_READ_M1);
+  const uint8_t fetched = z->read_byte(z->userdata, z->pc++, Z80_READ_M1);
+  if (z->refresh_cycle != NULL)
+    z->refresh_cycle(z->userdata, (uint16_t)((z->i << 8) | z->r));
+  return fetched;
 }
 
 // A port access holds the bus for 4 T (3 bus T plus the automatic wait T).
@@ -984,13 +990,16 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
     z->int_accept = Z80_ACCEPT_ALL;
     q_clear(z);
     z->ld_a_ir_late_pv = 0;
+    const uint8_t nmi_r_before = z->r;
     inc_r(z);
 
-    // The acknowledge M1 answers with no bus callback of its own; call()
+    // The acknowledge M1 answers with no host memory callback of its own; call()
     // carries one of its internal T, the rest runs here up front.
     z->bus_cycle_start = z->t_counter;
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 4;
+    if (z->refresh_cycle != NULL)
+      z->refresh_cycle(z->userdata, (uint16_t)((z->i << 8) | nmi_r_before));
     if (!ack_derived)
       z->cyc += z->timing->nmi_ack;
     call(z, 0x66);
@@ -1042,7 +1051,7 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
       // sampled-slots source the span below covers the whole acknowledge,
       // injected instruction included, up to the first prefix byte; the
       // follow-on steps charge their own spans.
-      inta(z);
+      inta(z, z->r);
       if (z->int_ack)
         z->int_ack(z);
       if (!ack_derived)
@@ -1077,11 +1086,12 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
             ack_start_slot) / 4;
       break;
 
-    case 1:
+    case 1: {
+      const uint8_t im1_r_before = z->r;
       inc_r(z);
       // Same shape as NMI above: one internal T in call(), the INTA cycle
       // up front, which runs the acknowledge hook.
-      inta(z);
+      inta(z, im1_r_before);
       if (z->int_ack)
         z->int_ack(z);
       if (!ack_derived)
@@ -1091,15 +1101,17 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
         z->cyc += (align_free_slot(z->t_counter + 1, ack_free_phase) -
             ack_start_slot) / 4;
       break;
+    }
 
     case 2: {
+      const uint8_t im2_r_before = z->r;
       inc_r(z);
       // The whole acknowledge answers with no host memory callback of its
       // own: the INTA cycle (which runs the acknowledge hook), one internal
       // T, then the two stack pushes back to back, then the two
       // vector-table reads back to back. Not call() above: the jump
       // target is only known after the reads, so the pushes run first.
-      inta(z);
+      inta(z, im2_r_before);
       if (z->int_ack)
         z->int_ack(z);
       // The vector byte is on the data bus only for the acknowledge
@@ -1294,6 +1306,8 @@ __attribute__((always_inline)) inline void z80_step(z80* const z) {
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 4;
     (void)z->read_byte(z->userdata, z->pc, Z80_READ_HALT_M1);
+    if (z->refresh_cycle != NULL)
+      z->refresh_cycle(z->userdata, (uint16_t)((z->i << 8) | z->r));
     exec_opcode(z, 0x00);
   } else if (z->pending_prefix == Z80_PREFIX_DDCB ||
       z->pending_prefix == Z80_PREFIX_FDCB) {
