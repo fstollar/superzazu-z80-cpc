@@ -4751,6 +4751,249 @@ static int run_haltfetch_test(void) {
   return r != 0;
 }
 
+// MARK: refresh cycle
+// The refresh cycle ends every M1 cycle: one hook call per M1 with I on the
+// high byte and the refresh counter as it stood before this cycle's increment
+// on the low byte. The hook runs after the M1 read part, so bus_cycle_start
+// and wait_sample_t still name the M1 cycle: its T3 is the sample slot plus
+// one. Operand, data and vector-table reads never call it.
+#define REFRESH_MAX_CALLS 16
+static uint16_t refresh_addrs[REFRESH_MAX_CALLS];
+static unsigned long refresh_buses[REFRESH_MAX_CALLS];
+static unsigned long refresh_slots[REFRESH_MAX_CALLS];
+static int refresh_count;
+static z80* refresh_cpu;
+
+static void record_refresh(void* userdata, uint16_t refresh_address) {
+  (void)userdata;
+  if (refresh_count < REFRESH_MAX_CALLS) {
+    refresh_addrs[refresh_count] = refresh_address;
+    refresh_buses[refresh_count] = refresh_cpu->bus_cycle_start;
+    refresh_slots[refresh_count] = refresh_cpu->wait_sample_t;
+    refresh_count += 1;
+  }
+}
+
+static void init_refresh_cpu(z80* const z) {
+  z80_init(z);
+  z->read_byte = rb;
+  z->write_byte = wb;
+  z->port_in = in;
+  z->port_out = out;
+  z->refresh_cycle = record_refresh;
+  z80_set_timing(z, &z80_timing_cpc);
+  memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
+  z->pc = 0;
+  z->sp = 0xF000;
+  z->i = 0x12;
+  z->r = 0x85; // bit 7 set: the hook keeps it
+  z->iff1 = 1;
+  z->iff2 = 1;
+  refresh_cpu = z;
+  refresh_count = 0;
+}
+
+// The recorded stream counts the refresh counter up by one per M1, with I
+// on the high byte and bit 7 kept: one call per M1 starting at the entry
+// counter, each stamped at the M1's own start with its own clear sample
+// slot one T past it (mask 0 stretches nothing).
+static int check_refresh_stream(const char* name, int want_calls, uint8_t start_r) {
+  if (refresh_count != want_calls) {
+    printf("*** ERROR %s: %d refresh calls (want %d)\n", name, refresh_count, want_calls);
+    return 1;
+  }
+  for (int i = 0; i < want_calls; i++) {
+    const uint8_t want_r = (uint8_t)(0x80 | (((start_r & 0x7F) + i) & 0x7F));
+    const uint16_t want_addr = (uint16_t)(0x1200 | want_r);
+    if (refresh_addrs[i] != want_addr) {
+      printf("*** ERROR %s call %d: addr %04X (want %04X)\n", name, i, refresh_addrs[i],
+          want_addr);
+      return 1;
+    }
+    if (refresh_slots[i] != refresh_buses[i] + 1) {
+      printf("*** ERROR %s call %d: sample %lu start %lu (want start + 1)\n", name, i,
+          refresh_slots[i], refresh_buses[i]);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int check_refresh_plain(void) {
+  z80 z;
+  init_refresh_cpu(&z);
+  memory[0x0000] = 0x00; // NOP
+  z80_step(&z);
+  int r = check_refresh_stream("plain nop", 1, 0x85);
+  if (z.r != 0x86) {
+    printf("*** ERROR plain nop: r %02X (want 86)\n", z.r);
+    r = 1;
+  }
+  return r;
+}
+
+static int check_refresh_prefix(void) {
+  // DD 21 34 12: one call for the prefix byte's own fetch, one for the
+  // opcode byte's, none for the two operand bytes.
+  z80 z;
+  init_refresh_cpu(&z);
+  memory[0x0000] = 0xDD;
+  memory[0x0001] = 0x21;
+  memory[0x0002] = 0x34;
+  memory[0x0003] = 0x12;
+  z80_step(&z); // DD prefix step
+  z80_step(&z); // 21 step: fetch plus two operand reads
+  return check_refresh_stream("dd prefix", 2, 0x85);
+}
+
+static int check_refresh_ddcb(void) {
+  // DD CB 05 46: one call for each prefix fetch; the tail step reads d
+  // and op as operands and the (ix+d) byte as data, with no M1 and no call.
+  z80 z;
+  init_refresh_cpu(&z);
+  memory[0x0000] = 0xDD;
+  memory[0x0001] = 0xCB;
+  memory[0x0002] = 0x05;
+  memory[0x0003] = 0x46; // bit 0,(ix+5)
+  z.ix = 0x4000;
+  memory[0x4005] = 0x81;
+  z80_step(&z); // DD
+  z80_step(&z); // CB
+  z80_step(&z); // tail: no M1
+  return check_refresh_stream("ddcb tail", 2, 0x85);
+}
+
+static int check_refresh_halt(void) {
+  z80 z;
+  init_refresh_cpu(&z);
+  memory[0x0000] = 0x76; // HALT
+  z80_step(&z); // executes HALT
+  if (!z.halted || z.pc != 1) {
+    printf("*** ERROR halt: after HALT halted %d pc %04X (want 1 0001)\n", z.halted, z.pc);
+    return 1;
+  }
+  z80_step(&z); // halted: fetch call, PC unchanged
+  z80_step(&z); // halted: fetch call
+  if (z.pc != 1) {
+    printf("*** ERROR halt: pc %04X (want 0001)\n", z.pc);
+    return 1;
+  }
+  return check_refresh_stream("halt", 3, 0x85);
+}
+
+static int check_refresh_nmi(void) {
+  z80 z;
+  init_refresh_cpu(&z);
+  memory[0x0000] = 0x00; // NOP
+  z80_gen_nmi(&z);
+  z80_step(&z); // fetch plus the NMI acknowledge
+  int r = check_refresh_stream("nmi", 2, 0x85);
+  if (z.pc != 0x66) {
+    printf("*** ERROR nmi: pc %04X (want 0066)\n", z.pc);
+    r = 1;
+  }
+  return r;
+}
+
+static int check_refresh_im1(void) {
+  z80 z;
+  init_refresh_cpu(&z);
+  memory[0x0000] = 0x00; // NOP
+  z.interrupt_mode = 1;
+  z80_gen_int(&z, 0xFF);
+  z80_step(&z); // fetch plus the IM 1 acknowledge
+  int r = check_refresh_stream("im1", 2, 0x85);
+  if (z.pc != 0x38) {
+    printf("*** ERROR im1: pc %04X (want 0038)\n", z.pc);
+    r = 1;
+  }
+  return r;
+}
+
+static int check_refresh_im2(void) {
+  z80 z;
+  init_refresh_cpu(&z);
+  memory[0x0000] = 0x00; // NOP
+  memory[0x1200] = 0x34;
+  memory[0x1201] = 0x12;
+  z.interrupt_mode = 2;
+  z80_gen_int(&z, 0x00);
+  z80_step(&z); // fetch plus the IM 2 acknowledge (the two vector reads add no call)
+  int r = check_refresh_stream("im2", 2, 0x85);
+  if (z.pc != 0x1234) {
+    printf("*** ERROR im2: pc %04X (want 1234)\n", z.pc);
+    r = 1;
+  }
+  return r;
+}
+
+static int check_refresh_im0(void) {
+  // Mode 0 with a CB vector: the first INTA plus the fetched NOP, then the
+  // follow-on INTA byte through the IM 0 bus. Three calls, R counting up.
+  z80 z;
+  init_refresh_cpu(&z);
+  memory[0x0000] = 0x00; // NOP
+  z.interrupt_mode = 0;
+  z80_gen_int(&z, 0xCB);
+  z80_step(&z); // fetch plus the first INTA, leaving the CB prefix pending
+  if (z.pending_prefix != Z80_PREFIX_CB) {
+    printf("*** ERROR im0: pending %02X (want CB)\n", z.pending_prefix);
+    return 1;
+  }
+  z80_step(&z); // follow-on INTA byte (the default bus byte), executed at once
+  return check_refresh_stream("im0", 3, 0x85);
+}
+
+static int check_refresh_stretched(void) {
+  // WAIT mask 0xD entered off the free phase: the T3 the hook's stamps
+  // name follows the stretch (the sample slot plus one), not the cycle
+  // start plus one.
+  z80 z;
+  init_refresh_cpu(&z);
+  z.periodic_wait_mask = 0x0D;
+  z.t_counter = 1; // entry + 1 is WAIT-busy: stretches to the free phase
+  memory[0x0000] = 0x00; // NOP
+  z80_step(&z);
+  if (refresh_count != 1) {
+    printf("*** ERROR stretched: %d refresh calls (want 1)\n", refresh_count);
+    return 1;
+  }
+  if (refresh_slots[0] != refresh_buses[0] + 4) {
+    printf("*** ERROR stretched: sample %lu start %lu (want start + 4)\n", refresh_slots[0],
+        refresh_buses[0]);
+    return 1;
+  }
+  if (refresh_addrs[0] != 0x1285) {
+    printf("*** ERROR stretched: addr %04X (want 1285)\n", refresh_addrs[0]);
+    return 1;
+  }
+  if (z.t_counter != 1 + 4 + 3) {
+    printf("*** ERROR stretched: t %lu (want 8)\n", z.t_counter);
+    return 1;
+  }
+  return 0;
+}
+
+static int run_refresh_test(void) {
+  memory = malloc(MEMORY_SIZE);
+  if (memory == NULL) {
+    return 1;
+  }
+  int r = 0;
+  r += check_refresh_plain();
+  r += check_refresh_prefix();
+  r += check_refresh_ddcb();
+  r += check_refresh_halt();
+  r += check_refresh_nmi();
+  r += check_refresh_im1();
+  r += check_refresh_im2();
+  r += check_refresh_im0();
+  r += check_refresh_stretched();
+  printf("*** refresh cycle test: %s\n", r == 0 ? "OK" : "FAILED");
+  free(memory);
+  return r != 0;
+}
+
 // MARK: test runner
 static int run_test(
     z80* const z, const char* filename, unsigned long cyc_expected) {
@@ -4867,6 +5110,9 @@ int main(int argc, char** argv) {
   if (argc > 1 && strcmp(argv[1], "haltfetch") == 0) {
     return run_haltfetch_test();
   }
+  if (argc > 1 && strcmp(argv[1], "refresh") == 0) {
+    return run_refresh_test();
+  }
 
   memory = malloc(MEMORY_SIZE);
   if (memory == NULL) {
@@ -4915,6 +5161,7 @@ int main(int argc, char** argv) {
     r += run_qlatch_test();
     r += run_ld_a_ir_bug_test();
     r += run_haltfetch_test();
+    r += run_refresh_test();
     r += run_cyc_source_test();
     r += run_wait_charge_test();
   }

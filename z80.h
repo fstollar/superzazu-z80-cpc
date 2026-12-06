@@ -122,6 +122,13 @@ struct z80 {
   // acknowledge either: each follow-on prefix is another INTA cycle with
   // pc still frozen, the same as the hardware.
   uint8_t (*im0_bus)(z80*, uint16_t pc, z80_im0_cycle_t cycle);
+  // The refresh cycle that ends every M1 cycle: called once the M1 cycle's
+  // read part is done, with the address the CPU drives in T3 and T4 (I on the
+  // high byte, the refresh counter as it stood before this cycle's increment
+  // on the low byte). bus_cycle_start and wait_sample_t still name the M1
+  // cycle: its T3 is the WAIT sample slot plus one. NULL (the default) skips
+  // the call.
+  void (*refresh_cycle)(void* userdata, uint16_t refresh_address);
   void* userdata;
 
   unsigned long cyc; // cycle count: the timing table's per-opcode costs,
