@@ -247,6 +247,8 @@ def main():
         'int_ack_im0': resolve('INT_ACK_IM0'),
         'int_ack_im1': resolve('INT_ACK_IM1'),
         'int_ack_im2': resolve('INT_ACK_IM2'),
+        # Costs are whole microseconds of a 4 MHz CPU: one unit is 4 T.
+        't_states_per_cycle_unit': (4, False, None),
     }
 
     assert resolve('JR_CC_T_BONUS')[0] == resolve('DJNZ_T_BONUS')[0], \

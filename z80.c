@@ -1385,6 +1385,7 @@ void z80_check_interrupt(z80* const z) {
 void z80_add_wait_states(z80* const z, unsigned n) {
   if (n == 0)
     return;
+  const unsigned long t_before = z->t_counter;
   z->t_counter += n;
   // The device released WAIT, but the board can still hold it: resume
   // sampling the periodic mask from the cycle's own clear sample slot
@@ -1393,6 +1394,18 @@ void z80_add_wait_states(z80* const z, unsigned n) {
   // recorded slot is the reset value, not a real clear slot, so even a
   // zero hold would stretch on a mask with bit 0 set.
   apply_sampled_waits(z, z->wait_sample_t + n);
+  // A wait state the CPU has run is part of the running bus cycle, so
+  // the cycle count follows the stretch just applied, rounded up to a
+  // whole table unit. On the WAIT-slot source the step's own span
+  // already covers the stretch (z80.c, the derived charge), so nothing
+  // is added there. The step-entry latch picks the source, so a mask or
+  // source change inside the step cannot split the charge.
+  if (cyc_table_now(z)) {
+    unsigned unit = z->timing->t_states_per_cycle_unit;
+    if (unit == 0)
+      unit = 1;
+    z->cyc += (z->t_counter - t_before + unit - 1) / unit;
+  }
 }
 
 // outputs to stdout a debug trace of the emulator

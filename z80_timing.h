@@ -33,6 +33,12 @@ typedef struct {
                        // which are totals); charged on the table source only
   uint8_t int_ack_im1; // INT acknowledge, interrupt mode 1
   uint8_t int_ack_im2; // INT acknowledge, interrupt mode 2
+
+  // How many T-states one unit of the table's costs stands for: 1 when
+  // the costs are T-states, 4 when they are whole microseconds of a
+  // 4 MHz CPU. A dynamic hold charges its applied stretch rounded up to
+  // whole units. A table that leaves this 0 is read as 1.
+  uint8_t t_states_per_cycle_unit;
 } z80_timing_t;
 
 extern const z80_timing_t z80_timing_generic;

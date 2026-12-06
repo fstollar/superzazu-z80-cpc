@@ -63,4 +63,5 @@ const z80_timing_t z80_timing_generic = {
                                 // the same +5 T-states as LDIR/etc; only
                                 // CPC's stretched-bus timing makes it diverge
   .nmi_ack = 11, .int_ack_im0 = 2, .int_ack_im1 = 13, .int_ack_im2 = 19,
+  .t_states_per_cycle_unit = 1, // costs are T-states
 };

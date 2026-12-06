@@ -86,5 +86,6 @@ const z80_timing_t z80_timing_cpc = {
   .int_ack_im0 = 1,
   .int_ack_im1 = 5,
   .int_ack_im2 = 7,
+  .t_states_per_cycle_unit = 4,
 };
 

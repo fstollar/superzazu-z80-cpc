@@ -3358,9 +3358,10 @@ static int check_wait_mask_no_free_phase_case(const char* name, int phase) {
     if (phase == 1) {
       // A device hold after the step adds its T and resumes sampling past
       // it instead of hanging: the recorded clear slot is not a real one
-      // under this mask, but there is nothing to stretch on.
+      // under this mask, but there is nothing to stretch on. On the table
+      // source the held T joins the cycle count.
       z80_add_wait_states(&z, 2);
-      _exit(z.t_counter == 6 && z.cyc == 4 && z.pc == 1 ? 0 : 2);
+      _exit(z.t_counter == 6 && z.cyc == 6 && z.pc == 1 ? 0 : 2);
     }
     // With no free phase the derived source falls back to the table.
     _exit(z.t_counter == 4 && z.cyc == 4 && z.pc == 1 ? 0 : 2);
@@ -3703,6 +3704,10 @@ static int run_wait_charge_test(void) {
   r += check_table_hold("table hold 8T", &z80_timing_cpc, 0xD, 8, 3, 2);
   // CPC table, no mask: a 3 T hold rounds up to one microsecond.
   r += check_table_hold("table hold rounds up", &z80_timing_cpc, 0x0, 3, 3, 1);
+  // A hold that re-stretches past the mask charges the whole applied
+  // stretch, not just the held T: generic table under 0xD, 2 T held from
+  // a clear slot, 2 T of mask stretch on top.
+  r += check_table_hold("table hold restretches", &z80_timing_generic, 0xD, 2, 11, 4);
   // WAIT-slot source: the span already covers the hold.
   r += check_slots_hold("slots hold 4T", 4, 1);
   r += check_slots_hold("slots hold 8T", 8, 2);

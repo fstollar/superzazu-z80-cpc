@@ -245,8 +245,10 @@ void z80_set_vendor(z80* const z, z80_vendor_t vendor);
 void z80_set_cyc_source(z80* const z, z80_cyc_source_t source);
 
 // Adds n T-states to the running bus cycle from inside one of its
-// callbacks, for a device that holds WAIT itself. Only the T counter
-// moves; the microsecond count is untouched.
+// callbacks, for a device that holds WAIT itself. The cycle count
+// follows: through the step's span on the WAIT-slot source, charged here
+// on the table source (the applied stretch, rounded up to whole units of
+// the timing table).
 void z80_add_wait_states(z80* const z, unsigned n);
 
 // Services any pending NMI/interrupt immediately, without executing another
