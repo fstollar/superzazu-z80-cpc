@@ -3614,6 +3614,103 @@ static int run_cyc_source_test(void) {
   return r != 0;
 }
 
+// MARK: dynamic holds join the cycle count on the table source
+// A device that holds WAIT itself stretches the running bus cycle; the
+// stretched T is time the core has consumed, so the cycle count follows
+// it on the table source too. On the WAIT-slot source the step's own span
+// already covers the stretch, so a hold adds nothing more there.
+static unsigned hold_port_n = 0;
+
+static uint8_t hold_port_in(z80* const z, uint16_t port) {
+  (void)port;
+  if (hold_port_n != 0)
+    z80_add_wait_states(z, hold_port_n);
+  return 0xFF;
+}
+
+static int check_table_hold(const char* name, const z80_timing_t* timing,
+    uint8_t mask, unsigned hold_n, unsigned long opcode_cost,
+    unsigned long expected_extra) {
+  z80 z;
+  z80_init(&z);
+  z.read_byte = rb;
+  z.write_byte = wb;
+  z.port_in = hold_port_in;
+  z.port_out = out;
+  memset(memory, 0, MEMORY_SIZE);
+  memory[0x0000] = 0xDB; // IN A,(n)
+  memory[0x0001] = 0x34;
+  z.pc = 0;
+  z80_set_timing(&z, timing);
+  z80_set_cyc_source(&z, Z80_CYC_FROM_TABLE);
+  z.periodic_wait_mask = mask;
+  hold_port_n = hold_n;
+  z80_step(&z);
+  hold_port_n = 0;
+  const unsigned long want = opcode_cost + expected_extra;
+  if (z.cyc != want) {
+    printf("*** ERROR %s: cyc %lu (expected %lu)\n", name, z.cyc, want);
+    return 1;
+  }
+  return 0;
+}
+
+static unsigned long slots_in_a_n(unsigned mask, unsigned hold_n) {
+  z80 z;
+  z80_init(&z);
+  z.read_byte = rb;
+  z.write_byte = wb;
+  z.port_in = hold_port_in;
+  z.port_out = out;
+  memset(memory, 0, MEMORY_SIZE);
+  memory[0x0000] = 0xDB; // IN A,(n)
+  memory[0x0001] = 0x34;
+  z.pc = 0;
+  z80_set_timing(&z, &z80_timing_cpc);
+  z80_set_cyc_source(&z, Z80_CYC_FROM_WAIT_SLOTS);
+  z.periodic_wait_mask = (uint8_t)mask;
+  hold_port_n = hold_n;
+  z80_step(&z);
+  hold_port_n = 0;
+  return z.cyc;
+}
+
+// On the WAIT-slot source the step's own span already covers a hold, so
+// the hold changes the derived count by exactly its whole microseconds
+// and nothing more.
+static int check_slots_hold(const char* name, unsigned hold_n,
+    unsigned long expected_extra) {
+  const unsigned long base = slots_in_a_n(0xD, 0);
+  const unsigned long held = slots_in_a_n(0xD, hold_n);
+  if (held - base != expected_extra) {
+    printf("*** ERROR %s: held delta %lu (expected %lu)\n", name,
+        held - base, expected_extra);
+    return 1;
+  }
+  return 0;
+}
+
+static int run_wait_charge_test(void) {
+  memory = malloc(MEMORY_SIZE);
+  if (memory == NULL) {
+    return 1;
+  }
+  int r = 0;
+  // Generic table, no mask: a 3 T port hold joins the count whole.
+  r += check_table_hold("table hold no mask", &z80_timing_generic, 0x0, 3, 11, 3);
+  // CPC table under the one-free-phase mask: whole-microsecond holds.
+  r += check_table_hold("table hold 4T", &z80_timing_cpc, 0xD, 4, 3, 1);
+  r += check_table_hold("table hold 8T", &z80_timing_cpc, 0xD, 8, 3, 2);
+  // CPC table, no mask: a 3 T hold rounds up to one microsecond.
+  r += check_table_hold("table hold rounds up", &z80_timing_cpc, 0x0, 3, 3, 1);
+  // WAIT-slot source: the span already covers the hold.
+  r += check_slots_hold("slots hold 4T", 4, 1);
+  r += check_slots_hold("slots hold 8T", 8, 2);
+  printf("*** wait charge test: %s\n", r == 0 ? "OK" : "FAILED");
+  free(memory);
+  return r != 0;
+}
+
 // MARK: host-driven interrupt check
 // With int_check_by_host set, z80_step() stops after recording
 // int_sample_point and leaves a pending interrupt alone; the host brings its
@@ -4655,6 +4752,9 @@ int main(int argc, char** argv) {
   if (argc > 1 && strcmp(argv[1], "cycsource") == 0) {
     return run_cyc_source_test();
   }
+  if (argc > 1 && strcmp(argv[1], "waitcharge") == 0) {
+    return run_wait_charge_test();
+  }
   if (argc > 1 && strcmp(argv[1], "strobe") == 0) {
     return run_strobe_test();
   }
@@ -4709,6 +4809,7 @@ int main(int argc, char** argv) {
     r += run_qlatch_test();
     r += run_ld_a_ir_bug_test();
     r += run_cyc_source_test();
+    r += run_wait_charge_test();
   }
   return r != 0;
 }
