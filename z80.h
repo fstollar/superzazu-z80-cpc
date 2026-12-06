@@ -177,10 +177,6 @@ struct z80 {
                                        // cycle-count sources and left alone
                                        // after, so a trailing acknowledge
                                        // still sees the instruction's own.
-  bool port_high_byte_from_a; // set while a port callback runs for the
-                              // two shapes whose port address takes its
-                              // high byte from A (IN A,(n), OUT (n),A);
-                              // clear for every other bus cycle.
 
   uint16_t pc, sp, ix, iy; // special purpose registers
   uint16_t mem_ptr; // "wz" register

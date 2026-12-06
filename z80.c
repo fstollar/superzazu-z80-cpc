@@ -85,7 +85,6 @@ static inline bool cyc_table_now(const z80* const z) {
 // settles 3rd-T versus last-Tw sampling.
 static inline void inta(z80* const z) {
   z->bus_cycle_start = z->t_counter;
-  z->port_high_byte_from_a = false;
   apply_sampled_waits(z, z->t_counter + 3);
   z->t_counter += 6;
 }
@@ -94,7 +93,6 @@ static inline uint8_t rb(z80* const z, uint16_t addr) {
   // data -- every HL/BC/DE/IX+d/nn operand, stack pop,
   // ex (sp),hl and block-op byte. A data read holds the bus for 3 T.
   z->bus_cycle_start = z->t_counter;
-  z->port_high_byte_from_a = false;
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 3;
   return z->read_byte(z->userdata, addr, Z80_READ_DATA);
@@ -104,7 +102,6 @@ static inline uint8_t rb(z80* const z, uint16_t addr) {
 // rb() above, tagged so the host can tell it apart.
 static inline uint8_t rb_im2(z80* const z, uint16_t addr) {
   z->bus_cycle_start = z->t_counter;
-  z->port_high_byte_from_a = false;
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 3;
   return z->read_byte(z->userdata, addr, Z80_READ_IM2_VECTOR);
@@ -113,7 +110,6 @@ static inline uint8_t rb_im2(z80* const z, uint16_t addr) {
 static inline void wb(z80* const z, uint16_t addr, uint8_t val) {
   // A data write holds the bus for 3 T, like a data read.
   z->bus_cycle_start = z->t_counter;
-  z->port_high_byte_from_a = false;
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 3;
   z->write_byte(z->userdata, addr, val);
@@ -160,14 +156,12 @@ static inline uint8_t nextb(z80* const z) {
   if (z->im0_active) {
     // IM 0: operand bytes are normal memory reads at the frozen PC.
     z->bus_cycle_start = z->t_counter;
-    z->port_high_byte_from_a = false;
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 3;
     return z->im0_bus ? z->im0_bus(z, z->pc, Z80_IM0_READ)
                       : z->read_byte(z->userdata, z->pc, Z80_READ_OPERAND);
   }
   z->bus_cycle_start = z->t_counter;
-  z->port_high_byte_from_a = false;
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 3;
   return z->read_byte(z->userdata, z->pc++, Z80_READ_OPERAND);
@@ -180,14 +174,12 @@ static inline uint16_t nextw(z80* const z) {
   if (z->im0_active) {
     // IM 0: both bytes are read at the frozen PC, low byte first.
     z->bus_cycle_start = z->t_counter;
-    z->port_high_byte_from_a = false;
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 3;
     const uint8_t lo = z->im0_bus
         ? z->im0_bus(z, z->pc, Z80_IM0_READ)
         : z->read_byte(z->userdata, z->pc, Z80_READ_OPERAND);
     z->bus_cycle_start = z->t_counter;
-    z->port_high_byte_from_a = false;
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 3;
     const uint8_t hi = z->im0_bus
@@ -215,26 +207,24 @@ static inline uint8_t fetchb(z80* const z) {
     return z->im0_bus ? z->im0_bus(z, z->pc, Z80_IM0_INTA) : 0xFF;
   }
   z->bus_cycle_start = z->t_counter;
-  z->port_high_byte_from_a = false;
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 4;
   return z->read_byte(z->userdata, z->pc++, Z80_READ_M1);
 }
 
 // A port access holds the bus for 4 T (3 bus T plus the automatic wait T).
-// high_byte_from_a marks the two shapes whose port address takes its high
-// byte from A (IN A,(n), OUT (n),A); every other shape takes it from B or C.
-static inline uint8_t port_rd(z80* const z, uint16_t port, bool high_byte_from_a) {
+// The accessed 16-bit port reaches the host through the port_in/port_out
+// callback below; its high byte is A for IN A,(n) and OUT (n),A, B or C
+// for every other shape.
+static inline uint8_t port_rd(z80* const z, uint16_t port) {
   z->bus_cycle_start = z->t_counter;
-  z->port_high_byte_from_a = high_byte_from_a;
   apply_sampled_waits(z, z->t_counter + 2);
   z->t_counter += 4;
   return z->port_in(z, port);
 }
 
-static inline void port_wr(z80* const z, uint16_t port, uint8_t val, bool high_byte_from_a) {
+static inline void port_wr(z80* const z, uint16_t port, uint8_t val) {
   z->bus_cycle_start = z->t_counter;
-  z->port_high_byte_from_a = high_byte_from_a;
   apply_sampled_waits(z, z->t_counter + 2);
   z->t_counter += 4;
   z->port_out(z, port, val);
@@ -794,7 +784,7 @@ static void in_r_c(z80* const z, uint8_t* r) {
   // MEMPTR = BC + 1 for every IN r,(C), taken before r is written (IN B
   // and IN C change BC).
   z->mem_ptr = get_bc(z) + 1;
-  *r = port_rd(z, get_bc(z), false);
+  *r = port_rd(z, get_bc(z));
   z->flags_written = 1;
   z->zf = *r == 0;
   z->sf = *r >> 7;
@@ -851,7 +841,7 @@ static uint8_t ini(z80* const z) {
   // The second fetch closes with one internal T ahead of the port read.
   internal_t_states(z, 1);
   uint16_t bc_before = get_bc(z);
-  uint8_t val = port_rd(z, bc_before, false);
+  uint8_t val = port_rd(z, bc_before);
   wb(z, get_hl(z), val);
   set_hl(z, get_hl(z) + 1);
   z->b -= 1;
@@ -864,7 +854,7 @@ static uint8_t ind(z80* const z) {
   // IND MEMPTR = BC_before_decrementing_B - 1 (memptr_eng.txt).
   internal_t_states(z, 1);
   uint16_t bc_before = get_bc(z);
-  uint8_t val = port_rd(z, bc_before, false);
+  uint8_t val = port_rd(z, bc_before);
   wb(z, get_hl(z), val);
   set_hl(z, get_hl(z) - 1);
   z->b -= 1;
@@ -882,7 +872,7 @@ static uint8_t outi(z80* const z) {
   internal_t_states(z, 1);
   uint8_t val = rb(z, get_hl(z));
   z->b -= 1;
-  port_wr(z, get_bc(z), val, false);
+  port_wr(z, get_bc(z), val);
   set_hl(z, get_hl(z) + 1);
   block_io_flags(z, val + z->l, val);
   z->mem_ptr = get_bc(z) + 1;
@@ -893,7 +883,7 @@ static uint8_t outd(z80* const z) {
   internal_t_states(z, 1);
   uint8_t val = rb(z, get_hl(z));
   z->b -= 1;
-  port_wr(z, get_bc(z), val, false);
+  port_wr(z, get_bc(z), val);
   set_hl(z, get_hl(z) - 1);
   block_io_flags(z, val + z->l, val);
   z->mem_ptr = get_bc(z) - 1;
@@ -999,7 +989,6 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
     // The acknowledge M1 answers with no bus callback of its own; call()
     // carries one of its internal T, the rest runs here up front.
     z->bus_cycle_start = z->t_counter;
-    z->port_high_byte_from_a = false;
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 4;
     if (!ack_derived)
@@ -1181,7 +1170,6 @@ void z80_init(z80* const z) {
   z->wait_sample_t = 0;
   z->int_sample_point = 0;
   z->step_m1_sample_tstate = 0;
-  z->port_high_byte_from_a = false;
   z->timing = &z80_timing_generic;
   z->vendor = Z80_VENDOR_ZILOG;
   z->cyc_source = Z80_CYC_FROM_TABLE;
@@ -1877,7 +1865,7 @@ void exec_opcode(z80* const z, uint8_t opcode) {
     // instruction, not B (as it is for the ED-prefixed "in r,(c)" form).
     const uint8_t port = nextb(z);
     const uint8_t a = z->a;
-    z->a = port_rd(z, (uint16_t)(a << 8) | port, true);
+    z->a = port_rd(z, (uint16_t)(a << 8) | port);
     z->mem_ptr = (uint16_t)(((a << 8) | port) + 1);
   } break; // in a,(n)
 
@@ -1885,7 +1873,7 @@ void exec_opcode(z80* const z, uint8_t opcode) {
     // same quirk as above: A supplies both the upper address byte and the
     // data byte for this instruction.
     const uint8_t port = nextb(z);
-    port_wr(z, (uint16_t)(z->a << 8) | port, z->a, true);
+    port_wr(z, (uint16_t)(z->a << 8) | port, z->a);
     z->mem_ptr = (port + 1) | (z->a << 8);
   } break; // out (n), a
 
@@ -2374,35 +2362,35 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
   } break; // indr
 
   case 0x41:
-    port_wr(z, get_bc(z), z->b, false);
+    port_wr(z, get_bc(z), z->b);
     z->mem_ptr = get_bc(z) + 1;
     break; // out (c), b
   case 0x49:
-    port_wr(z, get_bc(z), z->c, false);
+    port_wr(z, get_bc(z), z->c);
     z->mem_ptr = get_bc(z) + 1;
     break; // out (c), c
   case 0x51:
-    port_wr(z, get_bc(z), z->d, false);
+    port_wr(z, get_bc(z), z->d);
     z->mem_ptr = get_bc(z) + 1;
     break; // out (c), d
   case 0x59:
-    port_wr(z, get_bc(z), z->e, false);
+    port_wr(z, get_bc(z), z->e);
     z->mem_ptr = get_bc(z) + 1;
     break; // out (c), e
   case 0x61:
-    port_wr(z, get_bc(z), z->h, false);
+    port_wr(z, get_bc(z), z->h);
     z->mem_ptr = get_bc(z) + 1;
     break; // out (c), h
   case 0x69:
-    port_wr(z, get_bc(z), z->l, false);
+    port_wr(z, get_bc(z), z->l);
     z->mem_ptr = get_bc(z) + 1;
     break; // out (c), l
   case 0x71:
-    port_wr(z, get_bc(z), 0, false);
+    port_wr(z, get_bc(z), 0);
     z->mem_ptr = get_bc(z) + 1;
     break; // out (c), 0
   case 0x79:
-    port_wr(z, get_bc(z), z->a, false);
+    port_wr(z, get_bc(z), z->a);
     z->mem_ptr = get_bc(z) + 1;
     break; // out (c), a
 

@@ -3780,16 +3780,16 @@ static int check_hostcheck_ei(void) {
   return 0;
 }
 
-// z80_init() clears the flag: a garbage-filled struct still steps flag-clear.
-// It also zeroes the M1 sample slot and the A-sourced port flag.
+// z80_init() zeroes the M1 sample slot: a garbage-filled struct still
+// steps with a clear slot.
 static int check_hostcheck_init(void) {
-  const char* name = "init clears the flag";
+  const char* name = "init clears the slot";
   z80 z;
   memset(&z, 0xA5, sizeof z);
   z80_init(&z);
-  if (z.step_m1_sample_tstate != 0 || z.port_high_byte_from_a) {
-    printf("*** ERROR %s: sample slot %lu high-byte flag %d (want 0 0)\n",
-        name, z.step_m1_sample_tstate, z.port_high_byte_from_a);
+  if (z.step_m1_sample_tstate != 0) {
+    printf("*** ERROR %s: sample slot %lu (want 0)\n",
+        name, z.step_m1_sample_tstate);
     return 1;
   }
   z.read_byte = rb;
@@ -3970,7 +3970,7 @@ static int run_hostequiv_test(void) {
 // mask 0xD (one free phase), on both cycle-count sources. The slot must be
 // the first free slot at or after entry T plus one; both windows must
 // follow the running cycle's start and WAIT sample T; only IN A,(n) and
-// OUT (n),A report the high byte from A. A trailing NMI acknowledge must
+// OUT (n),A address the port with the high byte from A. A trailing NMI acknowledge must
 // leave the slot alone, and the halted path reports the slot its fetch
 // would have used.
 #define STROBE_MAX_EVENTS 16
@@ -3979,12 +3979,13 @@ static struct {
              // 'i' port read, 'o' port write
   unsigned long start, sample;
   unsigned long iorq_begin, iorq_end, wr_begin, wr_end;
-  bool high_byte_from_a;
+  uint16_t port; // the accessed 16-bit port ('i'/'o' only): A in the high
+                 // byte for IN A,(n) and OUT (n),A, B or C otherwise
 } strobe_events[STROBE_MAX_EVENTS];
 static int strobe_event_count;
 static z80* strobe_cpu;
 
-static void strobe_record(char kind, z80* const z) {
+static void strobe_record(char kind, z80* const z, uint16_t port) {
   if (strobe_event_count < STROBE_MAX_EVENTS) {
     strobe_events[strobe_event_count].kind = kind;
     strobe_events[strobe_event_count].start = z->bus_cycle_start;
@@ -3995,34 +3996,31 @@ static void strobe_record(char kind, z80* const z) {
     strobe_events[strobe_event_count].iorq_end = iorq.end_half_tstates;
     strobe_events[strobe_event_count].wr_begin = wr.begin_half_tstates;
     strobe_events[strobe_event_count].wr_end = wr.end_half_tstates;
-    strobe_events[strobe_event_count].high_byte_from_a =
-        z->port_high_byte_from_a;
+    strobe_events[strobe_event_count].port = port;
     strobe_event_count++;
   }
 }
 
 static uint8_t strobe_rb(void* userdata, uint16_t addr, z80_read_kind_t kind) {
   (void)userdata;
-  strobe_record(kind == Z80_READ_M1 ? 'm' : 'r', strobe_cpu);
+  strobe_record(kind == Z80_READ_M1 ? 'm' : 'r', strobe_cpu, 0);
   return memory[addr];
 }
 
 static void strobe_wb(void* userdata, uint16_t addr, uint8_t val) {
   (void)userdata;
-  strobe_record('w', strobe_cpu);
+  strobe_record('w', strobe_cpu, 0);
   memory[addr] = val;
 }
 
 static uint8_t strobe_in(z80* const z, uint16_t port) {
-  (void)port;
-  strobe_record('i', z);
+  strobe_record('i', z, port);
   return 0xFF;
 }
 
 static void strobe_out(z80* const z, uint16_t port, uint8_t val) {
-  (void)port;
   (void)val;
-  strobe_record('o', z);
+  strobe_record('o', z, port);
 }
 
 // First free phase-1 slot at or after entry T plus one: mask 0xD leaves
@@ -4129,11 +4127,16 @@ static int check_strobe_shape(const char* name, const uint8_t* bytes,
       }
       const int want_a =
           port_kind != 0 && strobe_events[i].kind == port_kind;
-      if (strobe_events[i].high_byte_from_a != want_a) {
-        printf("*** ERROR %s: event %lu high byte from A %d (want %d)\n",
-            where, (unsigned long)i,
-            strobe_events[i].high_byte_from_a, want_a);
-        failed = 1;
+      if (strobe_events[i].kind == 'i' || strobe_events[i].kind == 'o') {
+        // The A-sourced shapes address the port with A (0x56 here) in the
+        // high byte; every other shape with B or C instead. The port
+        // argument carries the fact the flag used to report.
+        const uint8_t high = (uint8_t)(strobe_events[i].port >> 8);
+        if (want_a ? high != 0x56 : high == 0x56) {
+          printf("*** ERROR %s: event %lu port high byte %02X (want %s 56)\n",
+              where, (unsigned long)i, high, want_a ? "" : "not");
+          failed = 1;
+        }
       }
     }
     // The first M1 fetch opens at the step's entry T and samples the slot.
@@ -4247,20 +4250,20 @@ static int check_sample_slot_rows(void) {
   return failed;
 }
 
-static int im0_observed_high;
+static int im0_observed_bus;
 static uint8_t im0_observe_bus(z80* const z, uint16_t pc, z80_im0_cycle_t cycle) {
+  (void)z;
   (void)pc;
   (void)cycle;
-  if (z->port_high_byte_from_a)
-    im0_observed_high = 1;
+  im0_observed_bus = 1;
   return 0x00;
 }
 
-// The A-sourced port flag is clear for every non-port bus cycle: an IM0
-// CALL acknowledged right after an OUT (n),A reads its bytes through
-// im0_bus with the flag clear.
-static int check_im0_clears_high_byte(void) {
-  const char* name = "im0 clears the high byte flag";
+// An IM0 CALL acknowledged right after an OUT (n),A reads its bytes
+// through im0_bus, never through a port callback: the acknowledge vector
+// (0x00 here, RST 0) lands the PC at zero with the IM0 bus observed.
+static int check_im0_uses_bus(void) {
+  const char* name = "im0 uses the bus";
   z80 z;
   z80_init(&z);
   z.read_byte = strobe_rb;
@@ -4268,7 +4271,7 @@ static int check_im0_clears_high_byte(void) {
   z.port_in = strobe_in;
   z.port_out = strobe_out;
   memset(memory, 0, MEMORY_SIZE);
-  memory[0x1000] = 0xD3; // OUT (n),A sets the flag on its port cycle
+  memory[0x1000] = 0xD3; // OUT (n),A: the port cycle addresses (A<<8)|n
   memory[0x1001] = 0x34;
   z.pc = 0x1000;
   z.sp = 0xF000;
@@ -4277,19 +4280,21 @@ static int check_im0_clears_high_byte(void) {
   strobe_cpu = &z;
   strobe_event_count = 0;
   z80_step(&z);
-  if (!z.port_high_byte_from_a) {
-    printf("*** ERROR %s: OUT (n),A left the flag clear\n", name);
+  if (strobe_event_count < 1 ||
+      strobe_events[strobe_event_count - 1].kind != 'o' ||
+      strobe_events[strobe_event_count - 1].port != 0x5634) {
+    printf("*** ERROR %s: OUT (n),A left no 'o' port 5634 event\n", name);
     return 1;
   }
   z.interrupt_mode = 0;
   z80_gen_int(&z, 0xCD); // CALL: its bytes arrive through im0_bus
   z.im0_bus = im0_observe_bus;
-  im0_observed_high = 0;
+  im0_observed_bus = 0;
   strobe_event_count = 0;
   z80_step(&z);
-  if (z.pc != 0x0000 || im0_observed_high) {
-    printf("*** ERROR %s: pc %04X flag seen high %d (want 0000 0)\n",
-        name, z.pc, im0_observed_high);
+  if (z.pc != 0x0000 || !im0_observed_bus) {
+    printf("*** ERROR %s: pc %04X bus seen %d (want 0000 1)\n",
+        name, z.pc, im0_observed_bus);
     return 1;
   }
   return 0;
@@ -4324,7 +4329,7 @@ static int run_strobe_test(void) {
     r += check_strobe_shape("halt", halt, "", 0, derived, 1, -1, -1, 0);
   }
   r += check_sample_slot_rows();
-  r += check_im0_clears_high_byte();
+  r += check_im0_uses_bus();
   r += check_strobe_ack_slot();
   printf("*** strobe windows test: %s\n", r == 0 ? "OK" : "FAILED");
   free(memory);
