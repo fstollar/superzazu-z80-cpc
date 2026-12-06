@@ -4105,7 +4105,7 @@ static void strobe_record(char kind, z80* const z, uint16_t port) {
 
 static uint8_t strobe_rb(void* userdata, uint16_t addr, z80_read_kind_t kind) {
   (void)userdata;
-  strobe_record(kind == Z80_READ_M1 ? 'm' : 'r', strobe_cpu, 0);
+  strobe_record(kind == Z80_READ_M1 || kind == Z80_READ_HALT_M1 ? 'm' : 'r', strobe_cpu, 0);
   return memory[addr];
 }
 
@@ -4436,7 +4436,7 @@ static int run_strobe_test(void) {
     r += check_strobe_shape("out (c),b", out_c_b, "mo", 0, derived, 0, 10, 21, 1);
     r += check_strobe_shape("outi", outi, "mro", 0, derived, 0, 24, 29, 1);
     r += check_strobe_shape("ini", ini, "miw", 0, derived, 0, 12, 21, 1);
-    r += check_strobe_shape("halt", halt, "", 0, derived, 1, -1, -1, 0);
+    r += check_strobe_shape("halt", halt, "m", 0, derived, 1, -1, -1, 0);
   }
   r += check_sample_slot_rows();
   r += check_im0_uses_bus();
@@ -4626,7 +4626,7 @@ static int run_ackcyc_test(void) {
   mismatches += check_ack_span("incbc im1", 1, 0, 0x03, 0xFF, 6, 0x0038, 0, 0xD);
   mismatches += check_ack_span("incbc im2", 2, 0, 0x03, 0x20, 8, 0x1234, 0, 0xD);
   mismatches += check_ack_span("incbc nmi", 0, 1, 0x03, 0xFF, 6, 0x0066, 0, 0xD);
-  // A halted step runs 4 internal T before the trailing acknowledge, so
+  // A halted step runs one M1 cycle (4 T) before the trailing acknowledge, so
   // each total is one 4-T period above the acknowledge span: 6/8/5.
   mismatches += check_ack_span("halt im1", 1, 0, 0x76, 0xFF, 6, 0x0038, 1, 0xD);
   mismatches += check_ack_span("halt im2", 2, 0, 0x76, 0x20, 8, 0x1234, 1, 0xD);
@@ -4651,6 +4651,104 @@ static int run_ackcyc_test(void) {
   printf("*** acknowledge charge test: %s\n", mismatches == 0 ? "OK" : "FAILED");
   free(memory);
   return mismatches != 0;
+}
+
+// MARK: halt-state fetch
+// A halted CPU issues one M1 read per step at the byte after HALT: the byte
+// is discarded, PC stays, each step costs one NOP table charge and 4 T with
+// one R increment, sampling WAIT in T2 like any opcode fetch.
+static uint16_t halt_fetch_addrs[8];
+static z80_read_kind_t halt_fetch_kinds[8];
+static int halt_fetch_count;
+
+static uint8_t halt_fetch_rb(void* userdata, uint16_t addr, z80_read_kind_t kind) {
+  (void)userdata;
+  if (halt_fetch_count < 8) {
+    halt_fetch_addrs[halt_fetch_count] = addr;
+    halt_fetch_kinds[halt_fetch_count] = kind;
+    halt_fetch_count += 1;
+  }
+  return memory[addr];
+}
+
+static int check_halt_fetch(void) {
+  const char* name = "halt fetch";
+  z80 z;
+  z80_init(&z);
+  z.read_byte = halt_fetch_rb;
+  z.write_byte = wb;
+  z.port_in = in;
+  z.port_out = out;
+  z80_set_timing(&z, &z80_timing_cpc);
+  memset(memory, 0, MEMORY_SIZE);
+  memory[0x0000] = 0x76; // HALT
+  z.pc = 0;
+  z.sp = 0xF000;
+  z.r = 0x10;
+  z80_step(&z);
+  if (!z.halted || z.pc != 1) {
+    printf("*** ERROR %s: after HALT halted %d pc %04X (want 1 0001)\n", name, z.halted, z.pc);
+    return 1;
+  }
+  const unsigned long nop_charge = z80_timing_cpc.cyc_00[0x00];
+  const unsigned long t0 = z.t_counter;
+  const unsigned long cyc0 = z.cyc;
+  const uint8_t r0 = z.r;
+  halt_fetch_count = 0;
+  for (int i = 0; i < 5; i++) {
+    const unsigned long cycle_start = t0 + (unsigned long)i * 4;
+    const unsigned long want_t = t0 + (unsigned long)(i + 1) * 4;
+    const unsigned long want_cyc = cyc0 + (unsigned long)(i + 1) * nop_charge;
+    const uint8_t want_r = (uint8_t)((r0 & 0x80) | (((r0 & 0x7F) + i + 1) & 0x7F));
+    z80_step(&z);
+    if (!z.halted || z.pc != 1) {
+      printf("*** ERROR %s step %d: halted %d pc %04X (want 1 0001)\n", name, i, z.halted, z.pc);
+      return 1;
+    }
+    if (z.bus_cycle_start != cycle_start) {
+      printf("*** ERROR %s step %d: bus start %lu (want %lu)\n", name, i, z.bus_cycle_start, cycle_start);
+      return 1;
+    }
+    if (z.wait_sample_t != cycle_start + 1) {
+      printf("*** ERROR %s step %d: sample %lu (want %lu)\n", name, i, z.wait_sample_t, cycle_start + 1);
+      return 1;
+    }
+    if (z.t_counter != want_t) {
+      printf("*** ERROR %s step %d: t %lu (want %lu)\n", name, i, z.t_counter, want_t);
+      return 1;
+    }
+    if (z.cyc != want_cyc) {
+      printf("*** ERROR %s step %d: cyc %lu (want %lu)\n", name, i, z.cyc, want_cyc);
+      return 1;
+    }
+    if (z.r != want_r) {
+      printf("*** ERROR %s step %d: r %02X (want %02X)\n", name, i, z.r, want_r);
+      return 1;
+    }
+  }
+  if (halt_fetch_count != 5) {
+    printf("*** ERROR %s: %d reads (want 5)\n", name, halt_fetch_count);
+    return 1;
+  }
+  for (int i = 0; i < 5; i++) {
+    if (halt_fetch_addrs[i] != 1 || halt_fetch_kinds[i] != Z80_READ_HALT_M1) {
+      printf("*** ERROR %s read %d: addr %04X kind %d (want 0001 %d)\n", name, i,
+          halt_fetch_addrs[i], (int)halt_fetch_kinds[i], (int)Z80_READ_HALT_M1);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int run_haltfetch_test(void) {
+  memory = malloc(MEMORY_SIZE);
+  if (memory == NULL) {
+    return 1;
+  }
+  int r = check_halt_fetch();
+  printf("*** halt fetch test: %s\n", r == 0 ? "OK" : "FAILED");
+  free(memory);
+  return r != 0;
 }
 
 // MARK: test runner
@@ -4766,6 +4864,9 @@ int main(int argc, char** argv) {
   if (argc > 1 && strcmp(argv[1], "ackcyc") == 0) {
     return run_ackcyc_test();
   }
+  if (argc > 1 && strcmp(argv[1], "haltfetch") == 0) {
+    return run_haltfetch_test();
+  }
 
   memory = malloc(MEMORY_SIZE);
   if (memory == NULL) {
@@ -4813,6 +4914,7 @@ int main(int argc, char** argv) {
     r += run_prefix_step_test();
     r += run_qlatch_test();
     r += run_ld_a_ir_bug_test();
+    r += run_haltfetch_test();
     r += run_cyc_source_test();
     r += run_wait_charge_test();
   }

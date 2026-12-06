@@ -36,14 +36,17 @@ typedef struct z80 z80;
 // of DD CB d op, which a real Z80 reads as non-M1 cycles); im2_vector covers
 // the two IM2 vector-table reads during interrupt acceptance; data covers
 // every other rb/rw (HL/BC/DE/IX+d/nn operands, stack pops, ex (sp),hl,
-// block ops). debug covers z80_debug_output's trace peeks, which are never
+// block ops); halt_m1 covers the M1 cycle of the halt state, which reads
+// the byte after HALT, discards it and advances neither PC nor the
+// instruction stream; debug covers z80_debug_output's trace peeks, which are never
 // real bus cycles and must never trip the host's read-before-write check.
 typedef enum {
   Z80_READ_M1 = 0,
   Z80_READ_OPERAND = 1,
   Z80_READ_IM2_VECTOR = 2,
   Z80_READ_DATA = 3,
-  Z80_READ_DEBUG = 4
+  Z80_READ_DEBUG = 4,
+  Z80_READ_HALT_M1 = 5
 } z80_read_kind_t;
 
 // How the core charges the cycle count for an instruction. FROM_TABLE (the

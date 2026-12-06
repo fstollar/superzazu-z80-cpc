@@ -1262,7 +1262,7 @@ __attribute__((always_inline)) inline void z80_step(z80* const z) {
   z->ld_a_ir_late_pv = 0;
   // When deriving the cycle count from the WAIT-sampled slots, the charge
   // spans from the step's own M1 sample slot to the next step's. On the
-  // halted path no fetch runs; the slot is the one the fetch would have used.
+  // halted path the fetch runs; the slot is the one the fetch uses.
   // The mode is latched here for the whole step (cyc_derived_step): the
   // charge sites below read the latch, so they agree with this span even
   // if a callback changes the mask or source mid-step. The follow-on step
@@ -1286,9 +1286,13 @@ __attribute__((always_inline)) inline void z80_step(z80* const z) {
   z->step_m1_sample_tstate = first_free_slot(z->t_counter + 1, z->periodic_wait_mask);
   const unsigned long start_slot = derived_now ? z->step_m1_sample_tstate : 0;
   if (z->halted) {
-    // A halted CPU keeps fetching NOPs with no bus-visible advance here
-    // (no fetch is issued on this path); the 4 T run internal.
-    internal_t_states(z, 4);
+    // A halted CPU runs one M1 cycle per step: the byte after HALT is read
+    // and discarded, PC unchanged, then a NOP runs for the table charge
+    // and the R increment.
+    z->bus_cycle_start = z->t_counter;
+    apply_sampled_waits(z, z->t_counter + 1);
+    z->t_counter += 4;
+    (void)z->read_byte(z->userdata, z->pc, Z80_READ_HALT_M1);
     exec_opcode(z, 0x00);
   } else if (z->pending_prefix == Z80_PREFIX_DDCB ||
       z->pending_prefix == Z80_PREFIX_FDCB) {
