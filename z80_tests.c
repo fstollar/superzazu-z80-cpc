@@ -4128,13 +4128,14 @@ static int check_strobe_shape(const char* name, const uint8_t* bytes,
       const int want_a =
           port_kind != 0 && strobe_events[i].kind == port_kind;
       if (strobe_events[i].kind == 'i' || strobe_events[i].kind == 'o') {
-        // The A-sourced shapes address the port with A (0x56 here) in the
-        // high byte; every other shape with B or C instead. The port
-        // argument carries the fact the flag used to report.
-        const uint8_t high = (uint8_t)(strobe_events[i].port >> 8);
-        if (want_a ? high != 0x56 : high == 0x56) {
-          printf("*** ERROR %s: event %lu port high byte %02X (want %s 56)\n",
-              where, (unsigned long)i, high, want_a ? "" : "not");
+        // The A-sourced shapes address the full port (A<<8)|n -- 0x5634
+        // here; every other shape with B or C instead (high byte not A).
+        // The port argument carries the fact the flag used to report.
+        if (want_a ? strobe_events[i].port != 0x5634
+                   : (strobe_events[i].port >> 8) == 0x56) {
+          printf("*** ERROR %s: event %lu port %04X (want %s)\n",
+              where, (unsigned long)i, strobe_events[i].port,
+              want_a ? "5634" : "high byte not 56");
           failed = 1;
         }
       }
@@ -4261,7 +4262,8 @@ static uint8_t im0_observe_bus(z80* const z, uint16_t pc, z80_im0_cycle_t cycle)
 
 // An IM0 CALL acknowledged right after an OUT (n),A reads its bytes
 // through im0_bus, never through a port callback: the acknowledge vector
-// (0x00 here, RST 0) lands the PC at zero with the IM0 bus observed.
+// is 0xCD (CALL) and im0_bus supplies the operand bytes 0x00 0x00, so
+// CALL 0000 lands the PC at zero with the IM0 bus observed.
 static int check_im0_uses_bus(void) {
   const char* name = "im0 uses the bus";
   z80 z;
@@ -4296,6 +4298,12 @@ static int check_im0_uses_bus(void) {
     printf("*** ERROR %s: pc %04X bus seen %d (want 0000 1)\n",
         name, z.pc, im0_observed_bus);
     return 1;
+  }
+  for (int i = 0; i < strobe_event_count; i++) {
+    if (strobe_events[i].kind == 'i' || strobe_events[i].kind == 'o') {
+      printf("*** ERROR %s: event %d ran a port callback during the IM0 acknowledge\n", name, i);
+      return 1;
+    }
   }
   return 0;
 }
