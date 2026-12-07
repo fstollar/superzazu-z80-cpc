@@ -985,6 +985,12 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
   if (z->nmi_pending) {
     z->cyc_derived_step = ack_derived;
     z->nmi_pending = 0;
+    // The HALT output pin rises on the clock fall in the last T of the
+    // last halt-state cycle, half a T after the rising edge that sampled
+    // the interrupt. Reset never reports through the fork (z80_init clears
+    // the hook); the host raises the pin itself.
+    if (z->halted && z->halt_line != NULL)
+      z->halt_line(z->userdata, false, 2 * z->int_sample_point + 1);
     z->halted = 0;
     z->iff1 = 0;
     z->int_accept = Z80_ACCEPT_ALL;
@@ -1024,6 +1030,10 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
   if (z->int_pending && z->iff1) {
     z->cyc_derived_step = ack_derived;
     z->int_pending = 0;
+    // The HALT output pin rises on the clock fall in the last T of the
+    // last halt-state cycle (see the NMI path above).
+    if (z->halted && z->halt_line != NULL)
+      z->halt_line(z->userdata, false, 2 * z->int_sample_point + 1);
     z->halted = 0;
     z->iff1 = 0;
     z->iff2 = 0;
@@ -1664,7 +1674,13 @@ void exec_opcode(z80* const z, uint8_t opcode) {
     z->int_accept = Z80_ACCEPT_NMI_ONLY;
     break; // ei
   case 0x00: break; // nop
-  case 0x76: z->halted = 1; break; // halt
+  case 0x76:
+    z->halted = 1;
+    // The HALT output pin falls on the T4 clock fall of the HALT's own
+    // fetch (T2 is the WAIT sample slot, so T4 is two later).
+    if (z->halt_line != NULL)
+      z->halt_line(z->userdata, true, 2 * (z->wait_sample_t + 2) + 1);
+    break; // halt
 
   case 0x3C: z->a = inc(z, z->a); break; // inc a
   case 0x04: z->b = inc(z, z->b); break; // inc b
