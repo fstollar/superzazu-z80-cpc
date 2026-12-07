@@ -4996,6 +4996,172 @@ static int run_refresh_test(void) {
   return r != 0;
 }
 
+// MARK: halt line
+// The HALT output pin: one call per level change, never otherwise. The
+// fall lands on the T4 clock fall of the HALT's own fetch (2 * (T4) + 1
+// half-T); the rise lands on the clock fall in the last T of the last
+// halt-state cycle (2 * int_sample_point + 1), half a T after the rising
+// edge that sampled the interrupt.
+#define HALT_MAX_CALLS 8
+static int halt_line_calls;
+static bool halt_line_levels[HALT_MAX_CALLS];
+static unsigned long halt_line_edges[HALT_MAX_CALLS];
+static unsigned long halt_line_buses[HALT_MAX_CALLS];
+static unsigned long halt_line_slots[HALT_MAX_CALLS];
+static unsigned long halt_line_samples[HALT_MAX_CALLS];
+static z80* halt_line_cpu;
+
+static void record_halt_line(void* userdata, bool low, unsigned long edge_half_tstates) {
+  (void)userdata;
+  if (halt_line_calls < HALT_MAX_CALLS) {
+    halt_line_levels[halt_line_calls] = low;
+    halt_line_edges[halt_line_calls] = edge_half_tstates;
+    halt_line_buses[halt_line_calls] = halt_line_cpu->bus_cycle_start;
+    halt_line_slots[halt_line_calls] = halt_line_cpu->wait_sample_t;
+    halt_line_samples[halt_line_calls] = halt_line_cpu->int_sample_point;
+    halt_line_calls += 1;
+  }
+}
+
+static void init_halt_cpu(z80* const z) {
+  z80_init(z);
+  z->read_byte = rb;
+  z->write_byte = wb;
+  z->port_in = in;
+  z->port_out = out;
+  z->halt_line = record_halt_line;
+  z80_set_timing(z, &z80_timing_cpc);
+  memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
+  z->pc = 0;
+  z->sp = 0xF000;
+  halt_line_cpu = z;
+  halt_line_calls = 0;
+}
+
+static int check_halt_fall(void) {
+  const char* name = "halt fall";
+  z80 z;
+  init_halt_cpu(&z);
+  memory[0x0000] = 0x76; // HALT
+  z80_step(&z);
+  if (!z.halted || z.pc != 1) {
+    printf("*** ERROR %s: after HALT halted %d pc %04X (want 1 0001)\n", name, z.halted, z.pc);
+    return 1;
+  }
+  if (halt_line_calls != 1 || !halt_line_levels[0]) {
+    printf("*** ERROR %s: %d calls (want 1 low)\n", name, halt_line_calls);
+    return 1;
+  }
+  // The T4 clock fall of the HALT's own fetch.
+  if (halt_line_edges[0] != 2 * (halt_line_slots[0] + 2) + 1) {
+    printf("*** ERROR %s: edge %lu (want 2 * (sample + 2) + 1 = %lu)\n", name,
+        halt_line_edges[0], 2 * (halt_line_slots[0] + 2) + 1);
+    return 1;
+  }
+  // Three halted steps: no edge, no further call.
+  for (int i = 0; i < 3; i++)
+    z80_step(&z);
+  if (halt_line_calls != 1) {
+    printf("*** ERROR %s: %d calls after 3 halted steps (want 1)\n", name, halt_line_calls);
+    return 1;
+  }
+  if (!z.halted) {
+    printf("*** ERROR %s: left halt without an interrupt\n", name);
+    return 1;
+  }
+  return 0;
+}
+
+static int check_halt_rise(const char* name, int nmi, int mode, uint8_t data, uint16_t exp_pc,
+    uint16_t org) {
+  z80 z;
+  init_halt_cpu(&z);
+  memory[org] = 0x76; // HALT
+  if (mode == 2 && !nmi) {
+    memory[0x0000] = 0x34; // IM 2 vector table (I is 0)
+    memory[0x0001] = 0x12;
+  }
+  z.pc = org;
+  z80_step(&z); // executes HALT: the fall call
+  if (!z.halted || z.pc != (uint16_t)(org + 1)) {
+    printf("*** ERROR %s: after HALT halted %d pc %04X (want 1 %04X)\n", name, z.halted, z.pc,
+        org + 1);
+    return 1;
+  }
+  if (halt_line_calls != 1) {
+    printf("*** ERROR %s: %d calls after HALT (want 1)\n", name, halt_line_calls);
+    return 1;
+  }
+  if (nmi)
+    z80_gen_nmi(&z);
+  else {
+    z.interrupt_mode = (uint8_t)mode;
+    z.iff1 = 1;
+    z.iff2 = 1;
+    z80_gen_int(&z, data);
+  }
+  z80_step(&z); // a halt-state cycle, then the acknowledge at its end
+  if (z.halted || z.pc != exp_pc) {
+    printf("*** ERROR %s: after the acknowledge halted %d pc %04X (want 0 %04X)\n", name,
+        z.halted, z.pc, exp_pc);
+    return 1;
+  }
+  if (halt_line_calls != 2 || halt_line_levels[1]) {
+    printf("*** ERROR %s: %d calls (want 2, second high)\n", name, halt_line_calls);
+    return 1;
+  }
+  // The clock fall in the last T of the last halt-state cycle, half a T
+  // after the rising edge that sampled the interrupt.
+  if (halt_line_edges[1] != 2 * halt_line_samples[1] + 1) {
+    printf("*** ERROR %s: edge %lu (want 2 * sample + 1 = %lu)\n", name, halt_line_edges[1],
+        2 * halt_line_samples[1] + 1);
+    return 1;
+  }
+  return 0;
+}
+
+static int check_halt_zero_width(void) {
+  // EI ; HALT with /INT already low: accepted at HALT's own boundary, so
+  // the fall and the rise carry the same tick, in that order.
+  const char* name = "halt zero width";
+  z80 z;
+  init_halt_cpu(&z);
+  memory[0x0000] = 0xFB; // EI
+  memory[0x0001] = 0x76; // HALT
+  z.interrupt_mode = 1;
+  z.iff1 = 1;
+  z.iff2 = 1;
+  z80_gen_int(&z, 0xFF);
+  z80_step(&z); // EI sets the hold-off
+  z80_step(&z); // HALT runs, then the trailing check takes the pending INT
+  if (halt_line_calls != 2 || !halt_line_levels[0] || halt_line_levels[1]) {
+    printf("*** ERROR %s: %d calls (want low then high)\n", name, halt_line_calls);
+    return 1;
+  }
+  if (halt_line_edges[0] != halt_line_edges[1]) {
+    printf("*** ERROR %s: fall %lu rise %lu (want the same edge)\n", name, halt_line_edges[0],
+        halt_line_edges[1]);
+    return 1;
+  }
+  return 0;
+}
+
+static int run_haltline_test(void) {
+  memory = malloc(MEMORY_SIZE);
+  if (memory == NULL) {
+    return 1;
+  }
+  int r = 0;
+  r += check_halt_fall();
+  r += check_halt_rise("halt nmi", 1, 0, 0xFF, 0x0066, 0x0000);
+  r += check_halt_rise("halt im1", 0, 1, 0xFF, 0x0038, 0x0000);
+  r += check_halt_rise("halt im2", 0, 2, 0x00, 0x1234, 0x0100);
+  r += check_halt_zero_width();
+  printf("*** halt line test: %s\n", r == 0 ? "OK" : "FAILED");
+  free(memory);
+  return r != 0;
+}
+
 // MARK: test runner
 static int run_test(
     z80* const z, const char* filename, unsigned long cyc_expected) {
@@ -5115,6 +5281,9 @@ int main(int argc, char** argv) {
   if (argc > 1 && strcmp(argv[1], "refresh") == 0) {
     return run_refresh_test();
   }
+  if (argc > 1 && strcmp(argv[1], "haltline") == 0) {
+    return run_haltline_test();
+  }
 
   memory = malloc(MEMORY_SIZE);
   if (memory == NULL) {
@@ -5163,6 +5332,7 @@ int main(int argc, char** argv) {
     r += run_qlatch_test();
     r += run_ld_a_ir_bug_test();
     r += run_haltfetch_test();
+    r += run_haltline_test();
     r += run_refresh_test();
     r += run_cyc_source_test();
     r += run_wait_charge_test();

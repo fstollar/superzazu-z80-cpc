@@ -1174,6 +1174,7 @@ void z80_init(z80* const z) {
   z->im0_bus = NULL;
   z->im0_active = 0;
   z->refresh_cycle = NULL;
+  z->halt_line = NULL;
   z->userdata = NULL;
 
   z->cyc = 0;

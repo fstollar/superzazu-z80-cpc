@@ -129,6 +129,11 @@ struct z80 {
   // cycle: its T3 is the WAIT sample slot plus one. NULL (the default) skips
   // the call.
   void (*refresh_cycle)(void* userdata, uint16_t refresh_address);
+  // The HALT output pin: called when the pin changes level, never otherwise.
+  // low is the new level (true: halted). edge_half_tstates is the falling
+  // clock edge that changes the pin, in half-T counts (two per T-state, as
+  // in z80_strobe_window_t). NULL (the default) skips the call.
+  void (*halt_line)(void* userdata, bool low, unsigned long edge_half_tstates);
   void* userdata;
 
   unsigned long cyc; // cycle count: the timing table's per-opcode costs,
