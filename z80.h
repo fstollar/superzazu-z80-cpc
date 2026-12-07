@@ -247,8 +247,9 @@ void z80_set_cyc_source(z80* const z, z80_cyc_source_t source);
 // Adds n T-states to the running bus cycle from inside one of its
 // callbacks, for a device that holds WAIT itself. The cycle count
 // follows: through the step's span on the WAIT-slot source, charged here
-// on the table source (the applied stretch, rounded up to whole units of
-// the timing table).
+// on the table source. Each call rounds the stretch it applied up to a
+// whole table unit on its own, so several sub-unit holds in one step
+// each round up (no remainder is carried).
 void z80_add_wait_states(z80* const z, unsigned n);
 
 // Services any pending NMI/interrupt immediately, without executing another
