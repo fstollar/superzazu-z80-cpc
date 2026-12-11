@@ -1,11 +1,11 @@
-/* Cycle ledger for the bus callbacks (13.41.46 Z0 baseline).
+/* Cycle ledger for the bus callbacks (the committed baseline of every bus cycle).
  *
  * For a fixed set of programs, every bus cycle the core issues is recorded
  * as (lines low, address, data out, T1, final sample slot, step origin,
  * byte read), each T relative to the step's entry counter except the step
  * origin, which z80_init resets per program. The committed LEDGER lines
- * below are today's behaviour; Z1-Z4 must keep them byte-identical except
- * the two O1/O2 rows named in the 13.41.46 design.
+ * below are today's behaviour; later steps must keep them byte-identical
+ * except the two O1/O2 rows the design names as intended changes.
  *
  * Build: make buscycle_test (kept out of the default src glob like the
  * T-state test: it has its own main). Run: ./buscycle_test (exit 0 when
