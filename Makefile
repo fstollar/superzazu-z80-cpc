@@ -16,7 +16,7 @@ $(bin): $(obj)
 tstate_test: z80_tstate_test.o z80.o z80_timing_generic.o z80_timing_cpc.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-# Bus-cycle ledger: the Z0 baseline of every bus cycle the core issues,
+# Bus-cycle ledger: the baseline of every bus cycle the core issues,
 # kept out of src like the T-state test (own main, own expectations).
 buscycle_test: z80_buscycle_test.o z80.o z80_timing_generic.o z80_timing_cpc.o
 	$(CC) -o $@ $^ $(LDFLAGS)

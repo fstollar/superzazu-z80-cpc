@@ -4,8 +4,7 @@
  * as (lines low, address, data out, T1, final sample slot, step origin,
  * byte read), each T relative to the step's entry counter except the step
  * origin, which z80_init resets per program. The committed LEDGER lines
- * below are today's behaviour; later steps must keep them byte-identical
- * except the two O1/O2 rows the design names as intended changes.
+ * below are today's behaviour; later steps must keep them byte-identical.
  *
  * Build: make buscycle_test (kept out of the default src glob like the
  * T-state test: it has its own main). Run: ./buscycle_test (exit 0 when
@@ -20,7 +19,7 @@
 
 static uint8_t ram[0x10000];
 static z80 *active_cpu;
-static unsigned long step_t_base;
+static unsigned long step_entry_tstate;
 static unsigned step_origin;
 static int hold_armed;
 static int hold_fired;
@@ -34,7 +33,7 @@ struct event {
   unsigned addr;
   unsigned data_out; /* writes and OUTs; 0 otherwise */
   unsigned data_in;  /* reads and INs; INTA byte for A; 0 otherwise */
-  unsigned t1;       /* bus_cycle_start, step-relative */
+  unsigned bus_cycle_start_tstate; /* bus_cycle_start, step-relative */
   unsigned sample;   /* wait_sample_t, step-relative */
   unsigned origin;   /* step_m1_sample_tstate, absolute (0-based per program) */
 };
@@ -50,8 +49,8 @@ static void record(char kind, unsigned addr, unsigned data_out, unsigned data_in
     e->addr = addr;
     e->data_out = data_out;
     e->data_in = data_in;
-    e->t1 = (unsigned)(cpu->bus_cycle_start - step_t_base);
-    e->sample = (unsigned)(cpu->wait_sample_t - step_t_base);
+    e->bus_cycle_start_tstate = (unsigned)(cpu->bus_cycle_start - step_entry_tstate);
+    e->sample = (unsigned)(cpu->wait_sample_t - step_entry_tstate);
     e->origin = (unsigned)cpu->step_m1_sample_tstate;
   }
 }
@@ -275,7 +274,7 @@ static void begin_step(z80 *z)
   event_count = 0;
   active_cpu = z;
   hold_fired = 0;
-  step_t_base = z->t_counter;
+  step_entry_tstate = z->t_counter;
   step_origin = (unsigned)z->step_m1_sample_tstate;
   (void)step_origin;
 }
@@ -288,7 +287,7 @@ static size_t render(char *buf, size_t len, const char *name, const char *cfg)
   for (unsigned i = 0; i < event_count && used < len; ++i) {
     const struct event *e = &events[i];
     used += (size_t)snprintf(buf + used, len - used, " %c%04X:%02X:%02X:%u:%u:%u", e->kind, e->addr,
-        e->data_out & 0xFF, e->data_in & 0xFF, e->t1, e->sample, e->origin);
+        e->data_out & 0xFF, e->data_in & 0xFF, e->bus_cycle_start_tstate, e->sample, e->origin);
   }
   return used;
 }
