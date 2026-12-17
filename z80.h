@@ -117,12 +117,6 @@ typedef enum {
                                   // when a vendor is added
 } z80_vendor_t;
 
-// Kind of bus cycle requested from im0_bus (see struct z80).
-typedef enum {
-  Z80_IM0_INTA = 0, // follow-on opcode byte after a prefix (M1 + IORQ cycle)
-  Z80_IM0_READ = 1  // operand byte (normal memory read)
-} z80_im0_cycle_t;
-
 // Which prefix byte the next step decodes: NONE when no prefix is pending,
 // otherwise the prefix just fetched. Set by prefix steps, read back by the
 // next step's dispatch; cleared by z80_init.
@@ -150,32 +144,14 @@ struct z80 {
   // A plain byte peek for the debug output, outside any bus cycle: at the
   // caller's address, with no timing. NULL (the default) reads no bytes.
   uint8_t (*debug_peek)(void* userdata, uint16_t addr);
-  // The one I/O callback, for every IN and OUT: the cycle record says
-  // which (the WR line bit separates them) and carries the port address
-  // and, for a write, the byte driven. An IO read's return value is the
-  // byte read. Must be set before the first I/O access runs.
+  // The one I/O callback, for every IN and OUT and every
+  // interrupt-acknowledge cycle (the M1 and IORQ lines low, the frozen PC
+  // on the address bus): the cycle record says which (the WR line bit
+  // separates reads from writes) and carries the port address and, for a
+  // write, the byte driven. An IO read's return value is the byte read;
+  // an acknowledge cycle's return value is the acknowledged byte. Must
+  // be set before the first I/O access or acknowledge runs.
   z80_bus_cycle_fn io_request;
-  // The interrupt-acknowledge cycle's bus callback, for a maskable
-  // interrupt (not NMI): called once the cycle has opened, so
-  // the cycle record's first T-state is the acknowledge's first T and
-  // its sample slot the clear WAIT sample, and before the core uses
-  // int_data, so a host can supply
-  // the acknowledged byte here. NULL (the default) skips the call. In
-  // mode 2 the core keeps the byte present when the hook returns; a
-  // device raising after that does not change the acknowledged interrupt.
-  void (*int_ack)(z80*);
-  // During an IM 0 instruction, supplies every byte after the first (which
-  // comes from z80_gen_int). Z80_IM0_INTA is a follow-on opcode byte after a
-  // CB/ED/DD/FD prefix (an M1/IORQ cycle); Z80_IM0_READ is an operand byte
-  // (n, nn, d), which is a normal memory read. pc is the frozen
-  // pre-interrupt PC: it is never advanced while the instruction runs.
-  // NULL (the default): INTA reads 0xFF (nobody drives the bus); READ is an
-  // ordinary memory read at the frozen PC through the memory read with
-  // Z80_READ_OPERAND, which is what plain memory answers when no device
-  // overrides the read. A DD/FD run with no end never ends the
-  // acknowledge either: each follow-on prefix is another INTA cycle with
-  // pc still frozen, the same as the hardware.
-  uint8_t (*im0_bus)(z80*, uint16_t pc, z80_im0_cycle_t cycle);
   // The refresh cycle that ends every M1 cycle: called once the M1 cycle's
   // read part is done and the record has been repointed at the refresh
   // cycle: its address is what the CPU drives in T3 and T4 (I on the high
@@ -262,12 +238,20 @@ struct z80 {
   uint8_t pending_prefix; // z80_prefix_t: how the next step decodes
   uint8_t int_accept; // z80_accept_t: what the step end takes
   uint8_t interrupt_mode;
-  uint8_t int_data;
   bool iff1 : 1, iff2 : 1;
   bool halted : 1;
   bool int_pending : 1, nmi_pending : 1;
   uint8_t im0_active; // internal: set while an IM 0 instruction runs off the bus;
                       // bus routing only, no charge decision reads it
+  // Whether an IM 0 prefix chain issues its follow-on acknowledge cycles
+  // on the bus: when set (the default), each follow-on opcode byte after
+  // a prefix is another acknowledge cycle through io_request, at the
+  // frozen PC; when clear, the follow-on byte reads 0xFF and no cycle is
+  // issued (its refresh still runs). Operand bytes are ordinary memory
+  // reads at the frozen PC either way. A DD/FD run with no end never
+  // ends the acknowledge either: each follow-on prefix is another
+  // acknowledge cycle with pc still frozen, the same as the hardware.
+  bool im0_followon_cycles;
   // When set, z80_step() skips its trailing interrupt check after recording
   // int_sample_point (its Q latch still runs first): the host brings its INT
   // and NMI inputs up to that T and then calls z80_check_interrupt() itself,
@@ -286,7 +270,8 @@ typedef struct {
 } z80_strobe_window_t;
 
 // The cycle record's /IORQ window: twice its first T plus two to twice
-// its WAIT sample slot plus three.
+// its WAIT sample slot plus three; an acknowledge cycle's falls one T
+// later and rises at twice its sample slot plus two.
 z80_strobe_window_t z80_iorq_window(const z80_bus_cycle_t* const cycle);
 // The cycle record's /WR window: twice its first T plus three to twice
 // its WAIT sample slot plus three.
@@ -296,7 +281,9 @@ void z80_init(z80* const z);
 void z80_step(z80* const z);
 void z80_debug_output(z80* const z);
 void z80_gen_nmi(z80* const z);
-void z80_gen_int(z80* const z, uint8_t data);
+void z80_gen_int(z80* const z);
+// Drives the INT pin: low asserts a maskable interrupt request.
+void z80_set_int_line(z80* const z, bool low);
 void z80_set_timing(z80* const z, const z80_timing_t* timing);
 void z80_set_vendor(z80* const z, z80_vendor_t vendor);
 void z80_set_cyc_source(z80* const z, z80_cyc_source_t source);

@@ -106,16 +106,22 @@ static inline bool cyc_table_now(const z80* const z) {
 }
 
 // Interrupt-acknowledge M1: six T with two automatic waits, sampled at the
-// last automatic Tw. It sets the cycle start like any bus cycle but runs
-// no host callback: the acknowledged byte comes from the interrupt setup,
-// not the bus. The +3 sample is provisional until a hardware cross-check
-// settles 3rd-T versus last-Tw sampling. The refresh hook takes the counter
-// as it stood before the acknowledge's own increment, captured by the caller.
-static inline void inta(z80* const z, uint8_t r_before) {
+// last automatic Tw. It opens like any bus cycle (the M1 and IORQ lines
+// low, the frozen PC on the address bus), samples WAIT, advances the
+// counter and asks the I/O callback for the acknowledged byte; the
+// refresh cycle follows, as the hardware ends the acknowledge with it.
+// With to_bus false no callback runs and the byte reads 0xFF (nobody
+// drives the bus); the refresh still issues. The +3 sample is provisional
+// until a hardware cross-check settles 3rd-T versus last-Tw sampling. The
+// refresh takes the counter as it stood before the acknowledge's own
+// increment, captured by the caller.
+static inline uint8_t inta(z80* const z, uint8_t r_before, bool to_bus) {
   begin_cycle(z, Z80_CYCLE_INTERRUPT_ACKNOWLEDGE, z->pc, 0, Z80_READ_DATA);
   apply_sampled_waits(z, z->t_counter + 3);
   z->t_counter += 6;
+  const uint8_t byte = to_bus ? z->io_request(z->userdata, &z->cycle) : 0xFF;
   issue_refresh(z, r_before);
+  return byte;
 }
 
 static inline uint8_t rb(z80* const z, uint16_t addr) {
@@ -187,8 +193,7 @@ static inline uint8_t nextb(z80* const z) {
     begin_cycle(z, Z80_CYCLE_MEMORY_READ, z->pc, 0, Z80_READ_OPERAND);
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 3;
-    return z->im0_bus ? z->im0_bus(z, z->pc, Z80_IM0_READ)
-                      : z->memory_read(z->userdata, &z->cycle);
+    return z->memory_read(z->userdata, &z->cycle);
   }
   begin_cycle(z, Z80_CYCLE_MEMORY_READ, z->pc, 0, Z80_READ_OPERAND);
   apply_sampled_waits(z, z->t_counter + 1);
@@ -207,15 +212,11 @@ static inline uint16_t nextw(z80* const z) {
     begin_cycle(z, Z80_CYCLE_MEMORY_READ, z->pc, 0, Z80_READ_OPERAND);
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 3;
-    const uint8_t lo = z->im0_bus
-        ? z->im0_bus(z, z->pc, Z80_IM0_READ)
-        : z->memory_read(z->userdata, &z->cycle);
+    const uint8_t lo = z->memory_read(z->userdata, &z->cycle);
     begin_cycle(z, Z80_CYCLE_MEMORY_READ, z->pc, 0, Z80_READ_OPERAND);
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 3;
-    const uint8_t hi = z->im0_bus
-        ? z->im0_bus(z, z->pc, Z80_IM0_READ)
-        : z->memory_read(z->userdata, &z->cycle);
+    const uint8_t hi = z->memory_read(z->userdata, &z->cycle);
     return (uint16_t)((hi << 8) | lo);
   }
   const uint8_t lo = nextb(z);
@@ -230,12 +231,14 @@ static inline uint16_t nextw(z80* const z) {
 static inline uint8_t fetchb(z80* const z) {
   if (z->im0_active) {
     // IM 0: a follow-on opcode byte after a prefix is another full INTA
-    // cycle -- no PC increment. It runs no host memory callback; on the
-    // table source it still adds the acknowledge overhead, on the
+    // cycle -- no PC increment. With follow-on cycles issued it runs on
+    // the bus through the I/O callback; without them the byte reads 0xFF
+    // and no cycle runs. Either way the acknowledge's charge applies: on
+    // the table source it adds the acknowledge overhead, on the
     // sampled-slots source the follow-on step's own span covers it.
-    inta(z, z->r);
+    const uint8_t byte = inta(z, z->r, z->im0_followon_cycles);
     if (cyc_table_now(z)) z->cyc += z->timing->int_ack_im0;
-    return z->im0_bus ? z->im0_bus(z, z->pc, Z80_IM0_INTA) : 0xFF;
+    return byte;
   }
   begin_cycle(z, Z80_CYCLE_OPCODE_FETCH, z->pc, 0, Z80_READ_M1);
   apply_sampled_waits(z, z->t_counter + 1);
@@ -1078,19 +1081,17 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
 
     switch (z->interrupt_mode) {
     case 0:
-      // The first byte (int_data) is read in the INTA M1 cycle. PC stays
-      // frozen at its pre-interrupt value for the whole instruction; bytes
-      // after the first come from im0_bus (or the defaults). R is refreshed
-      // once per M1 by exec_opcode and the prefix handlers.
+      // The first byte is read in the INTA M1 cycle, through the I/O
+      // callback. PC stays frozen at its pre-interrupt value for the
+      // whole instruction; bytes after the first are follow-on INTA
+      // cycles (when issued, see im0_followon_cycles) or operand memory
+      // reads at the frozen PC. R is refreshed once per M1 by exec_opcode
+      // and the prefix handlers.
       //
-      // The INTA cycle and the off-bus bytes run with no host memory
-      // callback; the INTA cycle runs the acknowledge hook below. On the
-      // sampled-slots source the span below covers the whole acknowledge,
-      // injected instruction included, up to the first prefix byte; the
-      // follow-on steps charge their own spans.
-      inta(z, z->r);
-      if (z->int_ack)
-        z->int_ack(z);
+      // On the sampled-slots source the span below covers the whole
+      // acknowledge, injected instruction included, up to the first
+      // prefix byte; the follow-on steps charge their own spans.
+      const uint8_t ack_byte = inta(z, z->r, true);
       if (!ack_derived)
         z->cyc += z->timing->int_ack_im0;
       z->im0_active = 1;
@@ -1101,16 +1102,16 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
       // unreachable on the board (the classic vector is 0xFF, the Plus
       // vector even, so neither is a prefix byte); only a host-driven bus
       // like the chainim0 test stages one.
-      if (z->int_data == 0xCB)
+      if (ack_byte == 0xCB)
         take_prefix(z, Z80_PREFIX_CB);
-      else if (z->int_data == 0xED)
+      else if (ack_byte == 0xED)
         take_prefix(z, Z80_PREFIX_ED);
-      else if (z->int_data == 0xDD)
+      else if (ack_byte == 0xDD)
         take_prefix(z, Z80_PREFIX_DD);
-      else if (z->int_data == 0xFD)
+      else if (ack_byte == 0xFD)
         take_prefix(z, Z80_PREFIX_FD);
       else
-        exec_opcode(z, z->int_data);
+        exec_opcode(z, ack_byte);
       if (z->pending_prefix == Z80_PREFIX_NONE) {
         z->im0_active = 0;
         // The off-bus instruction latches Q like any step does: without
@@ -1127,10 +1128,8 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
       const uint8_t im1_r_before = z->r;
       inc_r(z);
       // Same shape as NMI above: one internal T in call(), the INTA cycle
-      // up front, which runs the acknowledge hook.
-      inta(z, im1_r_before);
-      if (z->int_ack)
-        z->int_ack(z);
+      // up front, on the bus through the I/O callback.
+      (void)inta(z, im1_r_before, true);
       if (!ack_derived)
         z->cyc += z->timing->int_ack_im1;
       call(z, 0x38);
@@ -1143,20 +1142,17 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
     case 2: {
       const uint8_t im2_r_before = z->r;
       inc_r(z);
-      // The whole acknowledge answers with no host memory callback of its
-      // own: the INTA cycle (which runs the acknowledge hook), one internal
-      // T, then the two stack pushes back to back, then the two
-      // vector-table reads back to back. Not call() above: the jump
-      // target is only known after the reads, so the pushes run first.
-      inta(z, im2_r_before);
-      if (z->int_ack)
-        z->int_ack(z);
+      // The acknowledge runs on the bus: the INTA cycle (through the I/O
+      // callback), one internal T, then the two stack pushes back to
+      // back, then the two vector-table reads back to back. Not call()
+      // above: the jump target is only known after the reads, so the
+      // pushes run first.
       // The vector byte is on the data bus only for the acknowledge
-      // cycle, so latch the byte the hook leaves: a device raising later
+      // cycle, so latch the byte it returns: a device raising later
       // in the acknowledge must not change the vector of the interrupt
       // already taken. The pushes and the vector-table reads below keep
       // their cycles; only which byte forms the table address is fixed.
-      const uint8_t ack_data = z->int_data;
+      const uint8_t ack_data = inta(z, im2_r_before, true);
       internal_t_states(z, 1);
       if (!ack_derived)
         z->cyc += z->timing->int_ack_im2;
@@ -1206,10 +1202,9 @@ void z80_init(z80* const z) {
   z->memory_write = NULL;
   z->debug_peek = NULL;
   z->io_request = NULL;
-  z->int_ack = NULL;
   z->int_check_by_host = false;
-  z->im0_bus = NULL;
   z->im0_active = 0;
+  z->im0_followon_cycles = 1;
   z->refresh = NULL;
   z->halt_line = NULL;
   z->userdata = NULL;
@@ -1279,7 +1274,6 @@ void z80_init(z80* const z) {
   z->halted = 0;
   z->int_pending = 0;
   z->nmi_pending = 0;
-  z->int_data = 0;
 }
 
 // The running cycle's strobe windows, in half-T counts from the cycle's
@@ -1287,6 +1281,12 @@ void z80_init(z80* const z) {
 // inside a bus callback from the cycle record, so the values are the
 // running cycle's own even once the core has moved on.
 z80_strobe_window_t z80_iorq_window(const z80_bus_cycle_t* const cycle) {
+  if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE) {
+    const z80_strobe_window_t w = {
+      2 * cycle->first_tstate + 5, 2 * (cycle->wait_sample_tstate + 1)
+    };
+    return w;
+  }
   const z80_strobe_window_t w = {
     2 * cycle->first_tstate + 2, 2 * cycle->wait_sample_tstate + 3
   };
@@ -1489,9 +1489,13 @@ void z80_gen_nmi(z80* const z) {
 }
 
 // function to call when an INT is to be serviced
-void z80_gen_int(z80* const z, uint8_t data) {
+void z80_gen_int(z80* const z) {
   z->int_pending = 1;
-  z->int_data = data;
+}
+
+// drives the INT pin: low asserts a maskable interrupt request
+void z80_set_int_line(z80* const z, bool low) {
+  z->int_pending = low;
 }
 
 // executes a non-prefixed opcode
