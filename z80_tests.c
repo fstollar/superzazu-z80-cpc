@@ -105,8 +105,34 @@ static void record_out(z80* const z, uint16_t port, uint8_t val) {
  * the two. */
 static z80 *io_cpu;
 
+/* Staged acknowledge answers: stage_ack_byte() sets the byte the first
+ * acknowledge of a raise answers with; follow-on acknowledge cycles
+ * answer ack_follow_byte (0xFF unless a case sets it after staging). */
+static uint8_t ack_first_byte = 0xFF;
+static uint8_t ack_follow_byte = 0xFF;
+static unsigned ack_cycle_count;
+static int ack_follow_calls;
+
+static void stage_ack_byte(uint8_t first_byte) {
+  ack_first_byte = first_byte;
+  ack_follow_byte = 0xFF;
+  ack_cycle_count = 0;
+  ack_follow_calls = 0;
+}
+
+static uint8_t answer_ack_cycle(void) {
+  if (ack_cycle_count != 0) {
+    ack_follow_calls += 1;
+    return ack_follow_byte;
+  }
+  ack_cycle_count = 1;
+  return ack_first_byte;
+}
+
 static uint8_t io_request_test(void *userdata, const z80_bus_cycle_t *cycle) {
   (void)userdata;
+  if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE)
+    return answer_ack_cycle();
   if ((cycle->lines_low & Z80_LINE_WR) != 0) {
     out(io_cpu, cycle->address, cycle->data_out);
     return 0;
@@ -116,6 +142,8 @@ static uint8_t io_request_test(void *userdata, const z80_bus_cycle_t *cycle) {
 
 static uint8_t io_request_record(void *userdata, const z80_bus_cycle_t *cycle) {
   (void)userdata;
+  if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE)
+    return answer_ack_cycle();
   if ((cycle->lines_low & Z80_LINE_WR) != 0) {
     record_out(io_cpu, cycle->address, cycle->data_out);
     return 0;
@@ -498,6 +526,8 @@ static void ioflags_out(z80* const z, uint16_t port, uint8_t val) {
 
 static uint8_t ioflags_request(void *userdata, const z80_bus_cycle_t *cycle) {
   (void)userdata;
+  if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE)
+    return answer_ack_cycle();
   if ((cycle->lines_low & Z80_LINE_WR) != 0) {
     ioflags_out(io_cpu, cycle->address, cycle->data_out);
     return 0;
@@ -684,7 +714,7 @@ static int check_ei_boundary(const char* name, bool ei_on_bus) {
     z.interrupt_mode = 0;
     z.iff1 = 1;
     z.iff2 = 1;
-    z80_gen_int(&z, 0xFB);
+    stage_ack_byte(0xFB); z80_gen_int(&z);
     z80_step(&z);
     if (z.pc != 0x0001 || !z.iff1 || !z.iff2) {
       printf("*** ERROR %s: after EI on the bus pc %04X iff1 %d iff2 %d"
@@ -704,7 +734,7 @@ static int check_ei_boundary(const char* name, bool ei_on_bus) {
   const uint16_t next = z.pc;
 
   // Raised at EI's boundary and checked there again: not accepted.
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_check_interrupt(&z);
   if (z.pc != next || !z.int_pending) {
     printf("*** ERROR %s: interrupt accepted right after EI (pc %04X)\n",
@@ -778,7 +808,7 @@ static int check_ei_ei(void) {
   init_ei_cpu(&z);
   memory[0x0000] = 0xFB; // ei
   memory[0x0001] = 0xFB; // ei
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   z80_check_interrupt(&z);
   if (expect_held(name, "after the first EI", &z, 0x0001)) {
@@ -801,7 +831,7 @@ static int check_ei_di(void) {
   init_ei_cpu(&z);
   memory[0x0000] = 0xFB; // ei
   memory[0x0001] = 0xF3; // di
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   z80_step(&z);
   z80_check_interrupt(&z);
@@ -829,7 +859,7 @@ static int check_ei_halt(void) {
   init_ei_cpu(&z);
   memory[0x0000] = 0xFB; // ei
   memory[0x0001] = 0x76; // halt
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   if (expect_held(name, "after EI", &z, 0x0001)) {
     return 1;
@@ -851,7 +881,7 @@ static int check_prefixed_ei(void) {
   init_ei_cpu(&z);
   memory[0x0000] = 0xDD;
   memory[0x0001] = 0xFB; // ei
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z); // DD prefix step: the interrupt stays held
   z80_check_interrupt(&z);
   if (expect_held(name, "after the DD step", &z, 0x0001)) {
@@ -884,7 +914,7 @@ static int check_retn_pending(const char* name, bool iff2) {
   z.iff1 = 0;
   z.iff2 = iff2;
   z80_step(&z); // ED prefix step
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z); // RETN itself
   if (iff2) {
     return expect_taken(name, &z, 0x1234);
@@ -1072,21 +1102,37 @@ static int check_long_chain(void) {
   return 0;
 }
 
-// IM 0 follow-on bytes after a prefix arrive over the acknowledge bus with
+// IM 0 follow-on bytes after a prefix arrive over acknowledge cycles with
 // pc frozen: each bus byte is its own step, with no wrap bound. The first
 // step runs the NOP at 0 (pc to 1), then the acknowledge takes the first
-// prefix byte off int_data; each follow-on step fetches one byte over INTA
-// until LD iz,nn ends the instruction.
+// prefix byte; each follow-on step fetches one byte over its own
+// acknowledge cycle until LD iz,nn ends the instruction, its operand
+// bytes read at the frozen PC.
 static unsigned im0_intas;
 static int im0_prefixes_left;
 static int im0_reads;
 static int im0_acks;
 
-static uint8_t im0_chain_bus(z80* const bus_z, uint16_t bus_pc,
-    z80_im0_cycle_t cycle) {
-  (void)bus_z;
-  (void)bus_pc;
-  if (cycle == Z80_IM0_INTA) {
+static uint8_t im0_chain_read(void* userdata, const z80_bus_cycle_t* cycle) {
+  if (cycle->read_purpose == Z80_READ_OPERAND) {
+    im0_reads++;
+    if (im0_reads == 1) {
+      return 0x34;
+    }
+    if (im0_reads == 2) {
+      return 0x12;
+    }
+    return 0x00;
+  }
+  return rb(userdata, cycle);
+}
+
+static uint8_t im0_chain_request(void* userdata, const z80_bus_cycle_t* cycle) {
+  if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE) {
+    if (im0_acks == 0) {
+      im0_acks++;
+      return 0xDD; // the first prefix byte
+    }
     im0_intas++;
     if (im0_prefixes_left > 0) {
       im0_prefixes_left--;
@@ -1094,19 +1140,7 @@ static uint8_t im0_chain_bus(z80* const bus_z, uint16_t bus_pc,
     }
     return 0x21; // ld iz,**
   }
-  im0_reads++;
-  if (im0_reads == 1) {
-    return 0x34;
-  }
-  if (im0_reads == 2) {
-    return 0x12;
-  }
-  return 0x00;
-}
-
-static void im0_count_ack(z80* const ack_z) {
-  (void)ack_z;
-  im0_acks++;
+  return io_request_test(userdata, cycle);
 }
 
 static int check_im0_chain(void) {
@@ -1116,14 +1150,14 @@ static int check_im0_chain(void) {
   z.interrupt_mode = 0;
   z.iff1 = 1;
   z.iff2 = 1;
-  z.im0_bus = im0_chain_bus;
-  z.int_ack = im0_count_ack;
+  z.memory_read = im0_chain_read;
+  z.io_request = im0_chain_request;
   im0_intas = 0;
-  im0_prefixes_left = 999; // with int_data below: 1000 prefixes
+  im0_prefixes_left = 999; // with the first acknowledge byte: 1000 prefixes
   im0_reads = 0;
   im0_acks = 0;
   z.r = 0x10;
-  z80_gen_int(&z, 0xDD); // first prefix byte
+  stage_ack_byte(0xDD); z80_gen_int(&z); // first prefix byte
   const unsigned long cyc0 = z.cyc;
   int steps = 0;
   do {
@@ -1563,7 +1597,7 @@ static int check_prefix_int(void) {
   z.interrupt_mode = 1;
   z.iff1 = 1;
   z.iff2 = 1;
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   int r = 0;
   z80_step(&z);
   if (z.pc != 1 || !z.int_pending || z.sp != 0xF000) {
@@ -1622,7 +1656,7 @@ static int check_prefix_ei_nop(void) {
   init_prefix_ei_cpu(&z);
   memory[0x0000] = 0xFB; // ei
   memory[0x0001] = 0x00; // nop
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   int r = 0;
   if (z.pc != 1 || z.int_accept != Z80_ACCEPT_NMI_ONLY || !z.int_pending) {
@@ -1643,7 +1677,7 @@ static int check_prefix_ei_ei_nop(void) {
   memory[0x0000] = 0xFB; // ei
   memory[0x0001] = 0xFB; // ei
   memory[0x0002] = 0x00; // nop
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   z80_step(&z);
   int r = 0;
@@ -1667,7 +1701,7 @@ static int check_prefix_ei_dd_op(void) {
   memory[0x0002] = 0x21; // ld ix,**
   memory[0x0003] = 0x34;
   memory[0x0004] = 0x12;
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   z80_step(&z);
   int r = 0;
@@ -1707,19 +1741,17 @@ static int check_prefix_ei_nmi(void) {
 // T10, IM0 prefix: the bus gives DD, then 0x21 over INTA, then the
 // operands at the frozen PC. The acknowledge step leaves DD with the IM0
 // run still open; the next step loads IX and leaves PC frozen.
-static int prefix_im0_intas;
 static int prefix_im0_reads;
 
-static uint8_t prefix_im0_bus(z80* const bus_z, uint16_t bus_pc,
-    z80_im0_cycle_t cycle) {
-  (void)bus_z;
-  (void)bus_pc;
-  if (cycle == Z80_IM0_INTA) {
-    prefix_im0_intas++;
-    return 0x21; // ld iz,** after the DD prefix
+/* The follow-on acknowledge answers 0x21 (ld iz,** after the DD prefix)
+ * through the staged ack_follow_byte; the operand bytes at the frozen
+ * PC are 0x34 then 0x12. */
+static uint8_t prefix_im0_read(void* userdata, const z80_bus_cycle_t* cycle) {
+  if (cycle->read_purpose == Z80_READ_OPERAND) {
+    prefix_im0_reads++;
+    return prefix_im0_reads == 1 ? 0x34 : 0x12;
   }
-  prefix_im0_reads++;
-  return prefix_im0_reads == 1 ? 0x34 : 0x12;
+  return rb(userdata, cycle);
 }
 
 static int check_prefix_im0_once(bool derived) {
@@ -1729,14 +1761,15 @@ static int check_prefix_im0_once(bool derived) {
   z.interrupt_mode = 0;
   z.iff1 = 1;
   z.iff2 = 1;
-  z.im0_bus = prefix_im0_bus;
-  prefix_im0_intas = 0;
+  z.memory_read = prefix_im0_read;
   prefix_im0_reads = 0;
   if (derived) {
     z80_set_cyc_source(&z, Z80_CYC_FROM_WAIT_SLOTS);
     z.periodic_wait_mask = 0xD;
   }
-  z80_gen_int(&z, 0xDD); // the prefix byte on the bus
+  stage_ack_byte(0xDD); // the prefix byte on the bus
+  ack_follow_byte = 0x21;
+  z80_gen_int(&z);
   z80_step(&z);
   int r = 0;
   if (z.pc != 1 || z.pending_prefix != Z80_PREFIX_DD || !z.im0_active ||
@@ -1749,13 +1782,13 @@ static int check_prefix_im0_once(bool derived) {
   r += check_accept_matches_prefix(name, "after the acknowledge", &z);
   z80_step(&z);
   if (z.pc != 1 || z.pending_prefix != Z80_PREFIX_NONE || z.im0_active ||
-      z.cyc != 7 || z.ix != 0x1234 || prefix_im0_intas != 1 ||
+      z.cyc != 7 || z.ix != 0x1234 || ack_follow_calls != 1 ||
       prefix_im0_reads != 2) {
     printf("*** ERROR %s after the opcode: pc %04X pending %02X active %d"
         " cyc %lu ix %04X intas %d reads %d"
         " (expected 0001 NONE 0 7 1234 1 2)\n",
         name, z.pc, z.pending_prefix, z.im0_active, z.cyc, z.ix,
-        prefix_im0_intas, prefix_im0_reads);
+        ack_follow_calls, prefix_im0_reads);
     r = 1;
   }
   r += check_accept_matches_prefix(name, "after the opcode", &z);
@@ -2509,7 +2542,7 @@ static int check_q_after_int(void) {
   z.iff1 = 1;
   z.iff2 = 1;
   z.q = 0xA5;
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   int r = expect_taken(name, &z, 0x0002);
   if (z.q != 0) {
@@ -2618,7 +2651,7 @@ static int check_ldair_int_taken(void) {
   init_ldair_cpu(&z);
   memory[0x0000] = 0xED;
   memory[0x0001] = 0x57; // ld a,i
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z); // ED prefix step: the interrupt stays held
   z80_step(&z); // ld a,i: taken at its end
   int r = expect_taken(name, &z, 0x0002);
@@ -2639,7 +2672,7 @@ static int check_ldair_int_taken_nec(void) {
   memory[0x0000] = 0xED;
   memory[0x0001] = 0x57; // ld a,i
   z80_set_vendor(&z, Z80_VENDOR_NEC);
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z); // ED prefix step: the interrupt stays held
   z80_step(&z); // ld a,i: taken at its end
   int r = expect_taken(name, &z, 0x0002);
@@ -2684,7 +2717,7 @@ static int check_ldair_host_check(void) {
   z80_step(&z); // ED prefix step
   z80_check_interrupt(&z); // nothing pending
   z80_step(&z); // ld a,i runs with P/V set
-  z80_gen_int(&z, 0xFF); // raised after the step
+  stage_ack_byte(0xFF); z80_gen_int(&z); // raised after the step
   z80_check_interrupt(&z); // taken here
   int r = expect_taken(name, &z, 0x0002);
   if (z.a != 0x80 || pack_qf(&z) != 0x81) {
@@ -2704,7 +2737,7 @@ static int check_ldair_after_ei(void) {
   memory[0x0000] = 0xFB; // ei
   memory[0x0001] = 0xED;
   memory[0x0002] = 0x57; // ld a,i
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z); // ei
   if (expect_held(name, "after EI", &z, 0x0001)) {
     return 1;
@@ -2733,7 +2766,7 @@ static int check_ldair_ld_a_r(void) {
   memory[0x0000] = 0xED;
   memory[0x0001] = 0x5F; // ld a,r
   z.r = 0x10;
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   z80_step(&z);
   int r = expect_taken(name, &z, 0x0002);
@@ -2764,7 +2797,7 @@ static int check_ldair_after_nop(void) {
         name, z.a, pack_qf(&z));
     return 1;
   }
-  z80_gen_int(&z, 0xFF); // raised after LD A,I's step
+  stage_ack_byte(0xFF); z80_gen_int(&z); // raised after LD A,I's step
   z80_step(&z); // nop
   z80_check_interrupt(&z); // taken here
   int r = expect_taken(name, &z, 0x0003);
@@ -2807,7 +2840,7 @@ static int check_ldair_nmi_and_int(void) {
   memory[0x0000] = 0xED;
   memory[0x0001] = 0x57; // ld a,i
   z80_gen_nmi(&z);
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   z80_step(&z);
   if (z.pc != 0x0066 || pushed_return(&z) != 0x0002 || !z.int_pending ||
@@ -2830,7 +2863,7 @@ static int check_ldair_bug_off(void) {
   z.nmos_ld_a_ir_bug = 0;
   memory[0x0000] = 0xED;
   memory[0x0001] = 0x57; // ld a,i
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   z80_step(&z);
   int r = expect_taken(name, &z, 0x0002);
@@ -2851,7 +2884,7 @@ static int check_ldair_iff1_clear(void) {
   z.iff1 = 0;
   memory[0x0000] = 0xED;
   memory[0x0001] = 0x57; // ld a,i
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   z80_step(&z);
   if (expect_held(name, "after ld a,i", &z, 0x0002)) {
@@ -2873,7 +2906,7 @@ static int check_ldair_im0(void) {
   z.interrupt_mode = 0;
   memory[0x0000] = 0xED;
   memory[0x0001] = 0x57; // ld a,i
-  z80_gen_int(&z, 0xFF); // rst 38
+  stage_ack_byte(0xFF); z80_gen_int(&z); // rst 38
   z80_step(&z);
   z80_step(&z);
   int r = expect_taken(name, &z, 0x0002);
@@ -2895,7 +2928,7 @@ static int check_ldair_im2(void) {
   memory[0x0001] = 0x57; // ld a,i
   memory[0x8020] = 0x34;
   memory[0x8021] = 0x12;
-  z80_gen_int(&z, 0x20);
+  stage_ack_byte(0x20); z80_gen_int(&z);
   z80_step(&z);
   z80_step(&z);
   if (z.pc != 0x1234 || z.int_pending || pushed_return(&z) != 0x0002 ||
@@ -2919,7 +2952,7 @@ static int check_ldair_ld_i_a(void) {
   z.i = 0x00;
   memory[0x0000] = 0xED;
   memory[0x0001] = 0x47; // ld i,a
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   z80_step(&z);
   int r = expect_taken(name, &z, 0x0002);
@@ -2940,7 +2973,7 @@ static int check_ldair_other_flags(void) {
   seed_qf(&z, 0x00);
   z.a = 0xFF;
   memory[0x0000] = 0xAF; // xor a
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   int r = expect_taken(name, &z, 0x0001);
   if (z.a != 0x00 || pack_qf(&z) != 0x44) {
@@ -2966,7 +2999,7 @@ static int check_ldair_prefix_boundary(void) {
   z80_check_interrupt(&z);
   z80_step(&z);
   z80_check_interrupt(&z);
-  z80_gen_int(&z, 0xFF); // raised after LD A,I's step
+  stage_ack_byte(0xFF); z80_gen_int(&z); // raised after LD A,I's step
   z80_step(&z); // DD prefix step
   z80_check_interrupt(&z);
   if (expect_held(name, "after the DD step", &z, 0x0003)) {
@@ -3107,7 +3140,7 @@ static int run_push_order_test(void) {
   init_push_cpu(&z);
   z.interrupt_mode = 1;
   z.iff1 = 1;
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   r += check_push_order("im1 ack", 0x0FFF, 0x0FFE);
   r += check_pushed("im1 ack", &z, 0x0001);
@@ -3207,7 +3240,7 @@ static int check_im2order(const char* name, uint8_t data, uint16_t vec_lo_addr,
   memory[vec_lo_addr] = vec_lo;
   memory[vec_hi_addr] = vec_hi;
   im2order_event_count = 0;
-  z80_gen_int(&z, data);
+  stage_ack_byte(data); z80_gen_int(&z);
   z80_step(&z);
   int failed = 0;
   // The NOP return address 0x0001 pushes PCH 0x00 ahead of PCL 0x01.
@@ -3279,23 +3312,23 @@ static int run_im2order_test(void) {
 // The peripheral puts the vector byte on the data bus in response to the
 // acknowledge, so only the byte present at the acknowledge counts: a
 // device raising later in the acknowledge must not change the vector of
-// the interrupt already taken. Staged here with three bytes: one pending
-// before the step, one supplied by the host in the acknowledge hook (as
-// the int_ack contract allows), and one raised from the first push write
-// (the late raise the machine's DMA executor models). The latched byte is
-// the hook's; without the latch the late raise wins, and latching before
-// the hook loses the host-supplied byte.
+// the interrupt already taken. Staged here with the byte answered at the
+// acknowledge cycle itself (0x30) and a late raise from the first push
+// write (the late raise the machine's DMA executor models): the latched
+// byte is the acknowledge's, whatever raises afterwards.
 static int im2latch_fired;
 
-static void im2latch_ack(z80* z) {
-  z80_gen_int(z, 0x30);
+static uint8_t im2latch_request(void* userdata, const z80_bus_cycle_t* cycle) {
+  if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE)
+    return 0x30; // the byte present at the acknowledge
+  return io_request_test(userdata, cycle);
 }
 
 static uint8_t im2latch_wb(void* userdata, const z80_bus_cycle_t* cycle) {
   z80* const z = (z80*)userdata;
   if (!im2latch_fired) {
     im2latch_fired = 1;
-    z80_gen_int(z, 0xFF);
+    z80_gen_int(z);
   }
   memory[cycle->address] = cycle->data_out;
   return 0;
@@ -3310,10 +3343,9 @@ static int run_im2latch_test(void) {
   z80_init(&z);
   z.memory_read = rb;
   z.memory_write = im2latch_wb;
-  z.io_request = io_request_test;
+  z.io_request = im2latch_request;
   io_cpu = &z;
   z.userdata = &z;
-  z.int_ack = im2latch_ack;
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
   z.pc = 0;
   z.sp = 0xF000;
@@ -3321,14 +3353,14 @@ static int run_im2latch_test(void) {
   z.iff1 = 1;
   z.iff2 = 1;
   z.i = 0x10;
-  memory[0x1030] = 0x34; // the hook's byte vectors to 0x1234
+  memory[0x1030] = 0x34; // the acknowledge byte vectors to 0x1234
   memory[0x1031] = 0x12;
-  memory[0x1020] = 0x78; // the pre-step byte would vector to 0x5678
+  memory[0x1020] = 0x78; // a pre-step byte would vector to 0x5678
   memory[0x1021] = 0x56;
   memory[0x10FF] = 0xBC; // the late raise would vector to 0x9ABC
   memory[0x1100] = 0x9A;
   im2latch_fired = 0;
-  z80_gen_int(&z, 0x20);
+  stage_ack_byte(0x20); z80_gen_int(&z);
   z80_step(&z);
   int r = 0;
   if (z.pc != 0x1234 || z.sp != 0xEFFE || pushed_return(&z) != 0x0001) {
@@ -3529,6 +3561,8 @@ static uint8_t record_sample_wb(void* userdata, const z80_bus_cycle_t* cycle) {
 
 static uint8_t record_sample_request(void *userdata, const z80_bus_cycle_t *cycle) {
   (void)userdata;
+  if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE)
+    return answer_ack_cycle();
   sample_port_bus = cycle->first_tstate;
   sample_port_slot = cycle->wait_sample_tstate;
   sample_port_count += 1;
@@ -3658,6 +3692,8 @@ static unsigned hold_port_n = 0;
 
 static uint8_t hold_port_request(void *userdata, const z80_bus_cycle_t *cycle) {
   (void)userdata;
+  if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE)
+    return answer_ack_cycle();
   if ((cycle->lines_low & Z80_LINE_WR) != 0) {
     out(io_cpu, cycle->address, cycle->data_out);
     return 0;
@@ -3758,25 +3794,29 @@ static int run_wait_charge_test(void) {
 // With int_check_by_host set, z80_step() stops after recording
 // int_sample_point and leaves a pending interrupt alone; the host brings its
 // inputs up to that T and runs the check itself with z80_check_interrupt().
-// The acknowledge hook runs inside the INTA cycle, so it sees that cycle's
-// start T and clear WAIT sample slot.
+// The acknowledge callback runs inside the INTA cycle, so it sees that
+// cycle's start T and clear WAIT sample slot.
 static unsigned long ack_bus_start;
 static unsigned long ack_sample_t;
 static unsigned long ack_t_counter;
 static int ack_calls;
 
-static void record_ack(z80* const z) {
-  ack_calls += 1;
-  ack_bus_start = z->cycle.first_tstate;
-  ack_sample_t = z->cycle.wait_sample_tstate;
-  ack_t_counter = z->t_counter;
+static uint8_t ack_record_request(void* userdata, const z80_bus_cycle_t* cycle) {
+  if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE) {
+    ack_calls += 1;
+    ack_bus_start = cycle->first_tstate;
+    ack_sample_t = cycle->wait_sample_tstate;
+    ack_t_counter = io_cpu->t_counter;
+    return answer_ack_cycle();
+  }
+  return io_request_test(userdata, cycle);
 }
 
 static void init_ack_cpu(z80* const z) {
   z80_init(z);
   z->memory_read = rb;
   z->memory_write = wb;
-  z->io_request = io_request_test;
+  z->io_request = ack_record_request;
   io_cpu = z;
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
   z->pc = 0;
@@ -3784,12 +3824,11 @@ static void init_ack_cpu(z80* const z) {
   z->interrupt_mode = 1;
   z->iff1 = 1;
   z->iff2 = 1;
-  z->int_ack = record_ack;
   ack_calls = 0;
 }
 
-// Flag clear: the step accepts as before, and the hook runs inside the INTA
-// cycle: the record's first T and its clear WAIT sample slot
+// Flag clear: the step accepts as before, and the callback runs inside the
+// INTA cycle: the record's first T and its clear WAIT sample slot
 // slot, and the T counter sits six T past the start. The mask-0xD row pins
 // the clear slot past a stretch; NMI never calls the hook.
 static int check_ack_sighting(const char* name, int mode, uint8_t data,
@@ -3802,7 +3841,7 @@ static int check_ack_sighting(const char* name, int mode, uint8_t data,
   memory[0x1020] = 0x34;
   memory[0x1021] = 0x12;
   z.periodic_wait_mask = mask;
-  z80_gen_int(&z, data);
+  stage_ack_byte(data); z80_gen_int(&z);
   z80_step(&z);
   if (z.pc != exp_pc || z.int_pending || ack_calls != 1) {
     printf("*** ERROR %s: pc %04X int_pending %d calls %d"
@@ -3852,7 +3891,7 @@ static int check_hostcheck_set(void) {
   const char* name = "flag set";
   z80 clear;
   init_ack_cpu(&clear);
-  z80_gen_int(&clear, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&clear);
   z80_step(&clear);
   const unsigned long clear_bus = ack_bus_start;
   const unsigned long clear_sample = ack_sample_t;
@@ -3860,7 +3899,7 @@ static int check_hostcheck_set(void) {
   z80 host;
   init_ack_cpu(&host);
   host.int_check_by_host = true;
-  z80_gen_int(&host, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&host);
   z80_step(&host);
   if (host.pc != 0x0001 || !host.int_pending) {
     printf("*** ERROR %s: after the step pc %04X int_pending %d"
@@ -3892,7 +3931,7 @@ static int check_hostcheck_ei(void) {
   init_ack_cpu(&z);
   z.int_check_by_host = true;
   memory[0x0000] = 0xFB; // ei
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   if (z.pc != 0x0001 || !z.int_pending) {
     printf("*** ERROR %s: after EI pc %04X int_pending %d"
@@ -3934,7 +3973,7 @@ static int check_hostcheck_init(void) {
   }
   z.memory_read = rb;
   z.memory_write = wb;
-  z.io_request = io_request_test;
+  z.io_request = ack_record_request;
   io_cpu = &z;
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
   z.pc = 0;
@@ -3942,9 +3981,8 @@ static int check_hostcheck_init(void) {
   z.interrupt_mode = 1;
   z.iff1 = 1;
   z.iff2 = 1;
-  z.int_ack = record_ack;
   ack_calls = 0;
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z);
   if (z.int_check_by_host) {
     printf("*** ERROR %s: flag still set after z80_init()\n", name);
@@ -3967,14 +4005,14 @@ static int check_hostcheck_im0_q(void) {
   init_ack_cpu(&clear);
   clear.interrupt_mode = 0;
   clear.a = 0xAF;
-  z80_gen_int(&clear, 0xAF);
+  stage_ack_byte(0xAF); z80_gen_int(&clear);
   z80_step(&clear);
   z80 host;
   init_ack_cpu(&host);
   host.interrupt_mode = 0;
   host.a = 0xAF;
   host.int_check_by_host = true;
-  z80_gen_int(&host, 0xAF);
+  stage_ack_byte(0xAF); z80_gen_int(&host);
   z80_step(&host);
   z80_check_interrupt(&host);
   if (clear.q == 0) {
@@ -4013,12 +4051,16 @@ static int run_hostcheck_test(void) {
 static unsigned long equiv_cyc, equiv_bus, equiv_ws, equiv_t;
 static int equiv_calls;
 
-static void record_equiv(z80* const z) {
-  equiv_calls += 1;
-  equiv_cyc = z->cyc;
-  equiv_bus = z->cycle.first_tstate;
-  equiv_ws = z->cycle.wait_sample_tstate;
-  equiv_t = z->t_counter;
+static uint8_t equiv_request(void* userdata, const z80_bus_cycle_t* cycle) {
+  if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE) {
+    equiv_calls += 1;
+    equiv_cyc = io_cpu->cyc;
+    equiv_bus = cycle->first_tstate;
+    equiv_ws = cycle->wait_sample_tstate;
+    equiv_t = io_cpu->t_counter;
+    return answer_ack_cycle();
+  }
+  return io_request_test(userdata, cycle);
 }
 
 static void setup_equiv(z80* const z, int mode, uint8_t data, uint8_t mask,
@@ -4027,9 +4069,8 @@ static void setup_equiv(z80* const z, int mode, uint8_t data, uint8_t mask,
   z80_init(z);
   z->memory_read = rb;
   z->memory_write = wb;
-  z->io_request = io_request_test;
+  z->io_request = equiv_request;
   io_cpu = z;
-  z->int_ack = record_equiv;
   memset(memory, 0, MEMORY_SIZE);
   memory[0x0000] = op;
   memory[0x0001] = 0x00;
@@ -4050,7 +4091,7 @@ static void setup_equiv(z80* const z, int mode, uint8_t data, uint8_t mask,
   if (nmi)
     z80_gen_nmi(z);
   else
-    z80_gen_int(z, data);
+    stage_ack_byte(data); z80_gen_int(z);
   equiv_calls = 0;
 }
 
@@ -4166,6 +4207,8 @@ static void strobe_out(z80* const z, uint16_t port, uint8_t val) {
 
 static uint8_t strobe_request(void *userdata, const z80_bus_cycle_t *cycle) {
   (void)userdata;
+  if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE)
+    return answer_ack_cycle();
   if ((cycle->lines_low & Z80_LINE_WR) != 0) {
     strobe_out(io_cpu, cycle->address, cycle->data_out);
     return 0;
@@ -4402,23 +4445,21 @@ static int check_sample_slot_rows(void) {
 }
 
 static int im0_observed_bus;
-static uint8_t im0_observe_bus(z80* const z, uint16_t pc, z80_im0_cycle_t cycle) {
-  (void)z;
-  (void)pc;
-  (void)cycle;
-  im0_observed_bus = 1;
-  return 0x00;
+static uint8_t im0_observe_read(void* userdata, const z80_bus_cycle_t* cycle) {
+  if (cycle->read_purpose == Z80_READ_OPERAND && io_cpu->im0_active)
+    im0_observed_bus = 1;
+  return strobe_rb(userdata, cycle);
 }
 
-// An IM0 CALL acknowledged right after an OUT (n),A reads its bytes
-// through im0_bus, never through a port callback: the acknowledge vector
-// is 0xCD (CALL) and im0_bus supplies the operand bytes 0x00 0x00, so
-// CALL 0000 lands the PC at zero with the IM0 bus observed.
+// An IM0 CALL acknowledged right after an OUT (n),A reads its operand
+// bytes at the frozen PC through memory, never through a port callback:
+// the acknowledge byte is 0xCD (CALL) and the operand bytes there are
+// 0x00 0x00, so CALL 0000 lands the PC at zero with the IM0 reads seen.
 static int check_im0_uses_bus(void) {
   const char* name = "im0 uses the bus";
   z80 z;
   z80_init(&z);
-  z.memory_read = strobe_rb;
+  z.memory_read = im0_observe_read;
   z.memory_write = strobe_wb;
   z.io_request = strobe_request;
   io_cpu = &z;
@@ -4439,8 +4480,8 @@ static int check_im0_uses_bus(void) {
     return 1;
   }
   z.interrupt_mode = 0;
-  z80_gen_int(&z, 0xCD); // CALL: its bytes arrive through im0_bus
-  z.im0_bus = im0_observe_bus;
+  stage_ack_byte(0xCD); // CALL: its operand bytes read at the frozen PC
+  z80_gen_int(&z);
   im0_observed_bus = 0;
   strobe_event_count = 0;
   z80_step(&z);
@@ -4516,7 +4557,7 @@ static int check_ack_span(const char* name, int mode, int nmi, uint8_t op,
   if (nmi)
     z80_gen_nmi(&z);
   else
-    z80_gen_int(&z, data);
+    stage_ack_byte(data); z80_gen_int(&z);
   // An injected prefix byte is its own step, so a prefixed injected
   // instruction needs follow-on steps: run to the end of the instruction,
   // as the chainim0 test does. Anything else finishes in one step.
@@ -4553,7 +4594,7 @@ static int check_ack_mask_change_mode(int mode, uint8_t data,
   z.periodic_wait_mask = 0xD;
   z.interrupt_mode = (uint8_t)mode;
   z.i = 0x10;
-  z80_gen_int(&z, data);
+  stage_ack_byte(data); z80_gen_int(&z);
   z80_step(&z);
   int r = 0;
   // The NOP's derived period (1) plus the table charge.
@@ -4605,7 +4646,7 @@ static int check_ack_hold(int mode, uint8_t data, unsigned long expected) {
   z.periodic_wait_mask = 0xD;
   z.interrupt_mode = (uint8_t)mode;
   hold_added = 0;
-  z80_gen_int(&z, data);
+  stage_ack_byte(data); z80_gen_int(&z);
   z80_step(&z);
   if (z.cyc != expected || z.pc != 0x0038 || !hold_added) {
     printf("*** ERROR ack hold mode %d: cyc %lu pc %04X held %d (expected %lu 0038 1)\n",
@@ -4616,21 +4657,15 @@ static int check_ack_hold(int mode, uint8_t data, unsigned long expected) {
 }
 
 // IM 0 with a prefixed injection: the CB byte is the first INTA, the
-// follow-on byte (SET 0,(HL), 0xC6) a further one from the host bus. A
+// follow-on byte (SET 0,(HL), 0xC6) a further acknowledge cycle. A
 // host hold during the follow-on write must land in the step total, and
 // the follow-on step latches the derived-source decision like any other.
-static uint8_t im0_followon_byte(z80* const z, uint16_t pc, z80_im0_cycle_t kind) {
-  (void)z;
-  (void)pc;
-  return kind == Z80_IM0_INTA ? 0xC6 : 0;
-}
 
 static int check_im0_followon(const char* name, int hold, unsigned long exp_cyc,
     unsigned long exp_t) {
   z80 z;
   init_ack_cpu(&z);
   z.memory_write = wb_hold_once;
-  z.im0_bus = im0_followon_byte;
   z.userdata = &z;
   z80_set_timing(&z, &z80_timing_cpc);
   z80_set_cyc_source(&z, Z80_CYC_FROM_WAIT_SLOTS);
@@ -4639,7 +4674,9 @@ static int check_im0_followon(const char* name, int hold, unsigned long exp_cyc,
   z.h = 0x40;
   z.l = 0;
   hold_added = hold ? 0 : 1; // 1: the callback adds no hold
-  z80_gen_int(&z, 0xCB);
+  stage_ack_byte(0xCB);
+  ack_follow_byte = 0xC6;
+  z80_gen_int(&z);
   int steps = 0;
   do {
     z80_step(&z);
@@ -4951,7 +4988,7 @@ static int check_refresh_im1(void) {
   init_refresh_cpu(&z);
   memory[0x0000] = 0x00; // NOP
   z.interrupt_mode = 1;
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z); // fetch plus the IM 1 acknowledge
   int r = check_refresh_stream("im1", 2, 0x85, 0x2);
   if (z.pc != 0x38) {
@@ -4968,7 +5005,7 @@ static int check_refresh_im2(void) {
   memory[0x1200] = 0x34;
   memory[0x1201] = 0x12;
   z.interrupt_mode = 2;
-  z80_gen_int(&z, 0x00);
+  stage_ack_byte(0x00); z80_gen_int(&z);
   z80_step(&z); // fetch plus the IM 2 acknowledge (the two vector reads add no call)
   int r = check_refresh_stream("im2", 2, 0x85, 0x2);
   if (z.pc != 0x1234) {
@@ -4985,7 +5022,7 @@ static int check_refresh_im0(void) {
   init_refresh_cpu(&z);
   memory[0x0000] = 0x00; // NOP
   z.interrupt_mode = 0;
-  z80_gen_int(&z, 0xCB);
+  stage_ack_byte(0xCB); z80_gen_int(&z);
   z80_step(&z); // fetch plus the first INTA, leaving the CB prefix pending
   if (z.pending_prefix != Z80_PREFIX_CB) {
     printf("*** ERROR im0: pending %02X (want CB)\n", z.pending_prefix);
@@ -5147,7 +5184,7 @@ static int check_halt_rise(const char* name, int nmi, int mode, uint8_t data, ui
     z.interrupt_mode = (uint8_t)mode;
     z.iff1 = 1;
     z.iff2 = 1;
-    z80_gen_int(&z, data);
+    stage_ack_byte(data); z80_gen_int(&z);
   }
   z80_step(&z); // a halt-state cycle, then the acknowledge at its end
   if (z.halted || z.pc != exp_pc) {
@@ -5180,7 +5217,7 @@ static int check_halt_zero_width(void) {
   z.interrupt_mode = 1;
   z.iff1 = 1;
   z.iff2 = 1;
-  z80_gen_int(&z, 0xFF);
+  stage_ack_byte(0xFF); z80_gen_int(&z);
   z80_step(&z); // EI sets the hold-off
   z80_step(&z); // HALT runs, then the trailing check takes the pending INT
   if (halt_line_calls != 2 || !halt_line_levels[0] || halt_line_levels[1]) {

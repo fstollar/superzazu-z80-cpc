@@ -4,7 +4,10 @@
  * as (lines low, address, data out, T1, final sample slot, step origin,
  * byte read), each T relative to the step's entry counter except the step
  * origin, which z80_init resets per program. The committed LEDGER lines
- * below are today's behaviour; later steps must keep them byte-identical.
+ * below are the behaviour at the time of writing; later steps must keep
+ * them byte-identical, except where a step names its change. The
+ * acknowledge cycles run before their refresh cycle, so each acknowledge
+ * row now precedes its refresh row.
  *
  * Build: make buscycle_test (kept out of the default src glob like the
  * T-state test: it has its own main). Run: ./buscycle_test (exit 0 when
@@ -83,16 +86,59 @@ static uint8_t memory_write(void *user_data, const z80_bus_cycle_t *cycle)
   return 0;
 }
 
+/* Staged acknowledge bytes: the first acknowledge of a program answers
+ * ack_first_byte; follow-on INTA bytes answer im0_first / im0_second
+ * (plain NOP when unstaged). Reset per program in set_base. */
+static uint8_t ack_first_byte = 0xFF;
+static int ack_stage;
+static int im0_first = -1;
+static int im0_second = -1;
+
 /* The one I/O callback: an IO read returns 0x42, an IO write records
- * data_out. The strobe windows read off the record must match the cycle's
- * own T fields after the hold, so the moved sample slot is what the
- * windows are built from. */
+ * data_out, an acknowledge records 'A' (the first) or '0' (a follow-on)
+ * and returns the staged byte. The strobe windows read off the record
+ * must match the cycle's own T fields after the hold, so the moved
+ * sample slot is what the windows are built from: for an acknowledge
+ * the /IORQ window falls five half-T after its first T and rises one
+ * T past its sample slot. */
 static int window_failures;
 
 static uint8_t io_request(void *user_data, const z80_bus_cycle_t *cycle)
 {
   (void)user_data;
   z80 *cpu = active_cpu;
+  if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE) {
+    maybe_hold(cpu);
+    uint8_t v;
+    char kind;
+    if (ack_stage == 0) {
+      v = ack_first_byte;
+      kind = 'A';
+    } else if (ack_stage == 1 && im0_first >= 0) {
+      v = (uint8_t)im0_first;
+      kind = '0';
+    } else if (ack_stage == 2 && im0_second >= 0) {
+      v = (uint8_t)im0_second;
+      kind = '0';
+    } else {
+      v = 0x00;
+      kind = '0';
+    }
+    record(kind, cycle->address, 0, v, cpu);
+    ++ack_stage;
+    {
+      z80_strobe_window_t iorq = z80_iorq_window(cycle);
+      unsigned long t = cycle->first_tstate;
+      unsigned long smp = cycle->wait_sample_tstate;
+      if (iorq.begin_half_tstates != 2 * t + 5 ||
+          iorq.end_half_tstates != 2 * (smp + 1)) {
+        printf("FAIL window ACK addr %04X: iorq [%lu,%lu), t=%lu sample=%lu\n",
+            cycle->address, iorq.begin_half_tstates, iorq.end_half_tstates, t, smp);
+        ++window_failures;
+      }
+    }
+    return v;
+  }
   maybe_hold(cpu);
   int is_write = (cycle->lines_low & Z80_LINE_WR) != 0;
   record(is_write ? 'O' : 'I', cycle->address, is_write ? cycle->data_out : 0,
@@ -113,35 +159,6 @@ static uint8_t io_request(void *user_data, const z80_bus_cycle_t *cycle)
   return is_write ? 0 : 0x42;
 }
 
-/* Staged IM 0 follow-on bytes (-1: plain NOP). Reset per program. */
-static int im0_first = -1;
-static int im0_second = -1;
-static int im0_stage = 0;
-
-static void int_ack(z80 *cpu)
-{
-  maybe_hold(cpu);
-  record('A', cpu->pc, 0, cpu->int_data, cpu);
-}
-
-static uint8_t im0_bus(z80 *cpu, uint16_t pc, z80_im0_cycle_t cycle)
-{
-  maybe_hold(cpu);
-  if (cycle == Z80_IM0_INTA) {
-    /* Staged follow-on bytes for the prefix test; plain NOP otherwise. */
-    uint8_t v = 0x00;
-    if (im0_stage == 0 && im0_first >= 0)
-      v = (uint8_t)im0_first;
-    else if (im0_stage == 1 && im0_second >= 0)
-      v = (uint8_t)im0_second;
-    ++im0_stage;
-    record('0', pc, 0, v, cpu);
-    return v;
-  }
-  record('N', pc, 0, ram[pc], cpu);
-  return ram[pc];
-}
-
 static uint8_t refresh(void *userdata, const z80_bus_cycle_t *cycle)
 {
   (void)userdata;
@@ -158,8 +175,6 @@ static void set_base(z80 *z)
   z->memory_read = memory_read;
   z->memory_write = memory_write;
   z->io_request = io_request;
-  z->int_ack = int_ack;
-  z->im0_bus = im0_bus;
   z->refresh = refresh;
   z->userdata = 0;
   z->pc = 0x1000;
@@ -180,7 +195,6 @@ static void set_base(z80 *z)
   z->q = 0;
   z->int_accept = Z80_ACCEPT_ALL;
   z->interrupt_mode = 1;
-  z->int_data = 0;
   z->iff1 = 0;
   z->iff2 = 0;
   z->halted = 0;
@@ -188,7 +202,8 @@ static void set_base(z80 *z)
   z->nmi_pending = 0;
   z->im0_active = 0;
   im0_first = im0_second = -1;
-  im0_stage = 0;
+  ack_first_byte = 0xFF;
+  ack_stage = 0;
 }
 
 /* Committed ledger: one line per program step, from today's behaviour.
@@ -271,17 +286,17 @@ static const char *expected[] = {
   "LEDGER ddcb m0 2: R1000:00:DD:0:1:1 F1000:00:00:0:1:1",
   "LEDGER ddcb m0 2: R1001:00:CB:0:1:5 F1001:00:00:0:1:5",
   "LEDGER ddcb m0 4: R1002:00:02:0:1:9 R1003:00:06:3:4:9 R4002:00:00:8:9:9 W4002:00:00:12:13:9",
-  "LEDGER ack_im1_after_nop m0 6: R1000:00:00:0:1:1 F1000:00:00:0:1:1 F1001:00:00:4:7:1 A1001:00:FF:4:7:1 WEFFF:10:00:11:12:1 WEFFE:01:00:14:15:1",
+  "LEDGER ack_im1_after_nop m0 6: R1000:00:00:0:1:1 F1000:00:00:0:1:1 A1001:00:FF:4:7:1 F1001:00:00:4:7:1 WEFFF:10:00:11:12:1 WEFFE:01:00:14:15:1",
   "LEDGER ack_im1_after_nop m0 2: R0038:00:00:0:1:18 F1002:00:00:0:1:18",
-  "LEDGER ack_im2_after_mem m0 12: R1000:00:22:0:1:1 F2000:00:00:0:1:1 R1001:00:00:4:5:1 R1002:00:20:7:8:1 W2000:00:00:10:11:1 W2001:20:00:13:14:1 F2001:00:00:16:19:1 A1003:00:FF:16:19:1 WEFFF:10:00:23:24:1 WEFFE:03:00:26:27:1 R20FF:00:00:29:30:1 R2100:00:30:32:33:1",
+  "LEDGER ack_im2_after_mem m0 12: R1000:00:22:0:1:1 F2000:00:00:0:1:1 R1001:00:00:4:5:1 R1002:00:20:7:8:1 W2000:00:00:10:11:1 W2001:20:00:13:14:1 A1003:00:FF:16:19:1 F2001:00:00:16:19:1 WEFFF:10:00:23:24:1 WEFFE:03:00:26:27:1 R20FF:00:00:29:30:1 R2100:00:30:32:33:1",
   "LEDGER ack_im2_after_mem m0 2: R3000:00:00:0:1:36 F2002:00:00:0:1:36",
   "LEDGER halt_enter m0 2: R1000:00:76:0:1:1 F1000:00:00:0:1:1",
   "LEDGER halt_fetch m0 2: R1001:00:00:0:1:5 F1001:00:00:0:1:5",
-  "LEDGER ack_im0_from_halt m0 4: R1001:00:00:0:1:9 F1002:00:00:0:1:9 F1003:00:00:4:7:9 A1001:00:00:4:7:9",
+  "LEDGER ack_im0_from_halt m0 4: R1001:00:00:0:1:9 F1002:00:00:0:1:9 A1001:00:00:4:7:9 F1003:00:00:4:7:9",
   "LEDGER ack_im0_from_halt m0 2: R1001:00:00:0:1:19 F1004:00:00:0:1:19",
-  "LEDGER ack_im0_prefix m0 4: R1000:00:00:0:1:1 F1000:00:00:0:1:1 F1001:00:00:4:7:1 A1001:00:DD:4:7:1",
-  "LEDGER ack_im0_prefix m0 2: F1002:00:00:0:3:11 01001:00:DD:0:3:11",
-  "LEDGER ack_im0_prefix m0 2: F1003:00:00:0:3:17 01001:00:E9:0:3:17",
+  "LEDGER ack_im0_prefix m0 4: R1000:00:00:0:1:1 F1000:00:00:0:1:1 A1001:00:DD:4:7:1 F1001:00:00:4:7:1",
+  "LEDGER ack_im0_prefix m0 2: 01001:00:DD:0:3:11 F1002:00:00:0:3:11",
+  "LEDGER ack_im0_prefix m0 2: 01001:00:E9:0:3:17 F1003:00:00:0:3:17",
   "LEDGER ack_im0_prefix m0 2: R4000:00:00:0:1:23 F1004:00:00:0:1:23",
   NULL
 };
@@ -405,7 +420,7 @@ int main(void)
     set_base(z);
     load(z, p, sizeof(p));
     z->iff1 = z->iff2 = 1;
-    z80_gen_int(z, 0xFF);
+    z80_gen_int(z);
     for (int s = 0; s < 2; ++s) {
       begin_step(z);
       z80_step(z);
@@ -422,7 +437,7 @@ int main(void)
     ram[0x20FF] = 0x00;
     ram[0x2100] = 0x30;
     z->iff1 = z->iff2 = 1;
-    z80_gen_int(z, 0xFF);
+    z80_gen_int(z);
     for (int s = 0; s < 2; ++s) {
       begin_step(z);
       z80_step(z);
@@ -443,7 +458,8 @@ int main(void)
     begin_step(z);
     z80_step(z);
     end_step("halt_fetch", "m0");
-    z80_gen_int(z, 0x00);
+    ack_first_byte = 0x00;
+    z80_gen_int(z);
     for (int s = 0; s < 2; ++s) {
       begin_step(z);
       z80_step(z);
@@ -458,10 +474,11 @@ int main(void)
     z->interrupt_mode = 0;
     z->iff1 = 1;
     z->int_pending = 0;
-    /* Prime the bus: first byte DD (prefix), second E9 (JP (IX)). */
+    /* Prime the bus: first byte DD (prefix), then DD, then E9 (JP (IX)). */
+    ack_first_byte = 0xDD;
     im0_first = 0xDD;
     im0_second = 0xE9;
-    z80_gen_int(z, 0xDD);
+    z80_gen_int(z);
     /* Acknowledge (DD) + follow-on INTA (E9) + the JP (IX) fetch run. */
     for (int s = 0; s < 4; ++s) {
       begin_step(z);

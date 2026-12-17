@@ -77,11 +77,23 @@ static uint8_t memory_write(void *user_data, const z80_bus_cycle_t *cycle) {
   return 0;
 }
 
+/* Staged acknowledge bytes: the first acknowledge answers ack_byte,
+ * follow-ons ack_follow_byte. Reset per program in set_base; a case
+ * sets ack_byte before raising. */
+static uint8_t ack_byte;
+static uint8_t ack_follow_byte;
+static unsigned ack_stage;
+
 static uint8_t io_request(void *user_data, const z80_bus_cycle_t *cycle) {
   (void)user_data;
   if (event_count < MAX_EVENTS)
     event_start[event_count++] =
         (unsigned)(cycle->first_tstate - step_t_base);
+  if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE) {
+    uint8_t v = ack_stage == 0 ? ack_byte : ack_follow_byte;
+    ++ack_stage;
+    return v;
+  }
   return 0;
 }
 
@@ -113,7 +125,9 @@ static void set_base(z80 *z) {
   z->sf = z->zf = z->yf = z->hf = z->xf = z->pf = z->nf = z->cf = 0;
   z->int_accept = Z80_ACCEPT_ALL;
   z->interrupt_mode = 1;
-  z->int_data = 0;
+  ack_byte = 0;
+  ack_follow_byte = 0xFF;
+  ack_stage = 0;
   z->iff1 = 0;
   z->iff2 = 0;
   z->halted = 0;
@@ -182,23 +196,6 @@ static void end_step(const char *label, z80 *z) {
 #endif
 }
 
-/* Same delta check as end_step for a step that legitimately drives no bus
-   cycle: the DDCB tail reads its bytes in the earlier steps, and an opcode
-   run off the frozen IM0 bus arrives through the INTA path, which has no
-   callback, while the handler itself (RLC, NEG) touches no memory. */
-static void end_step_quiet(const char *label, z80 *z) {
-  unsigned delta_t = READ_T_COUNTER(z) - t_counter_before;
-  unsigned delta_cyc = z->cyc - cyc_before;
-  if (delta_t != delta_cyc) {
-    printf("FAIL %s: bus plus internal T is %u, generic cost is %u\n", label, delta_t, delta_cyc);
-    ++failures;
-  }
-  if (event_count != 0) {
-    printf("FAIL %s: %u bus events, want none\n", label, event_count);
-    ++failures;
-  }
-}
-
 static void check_pc(const char *label, z80 *z, uint16_t want) {
   if (z->pc != want) {
     printf("FAIL %s: pc is %04X, want %04X (wrong path ran)\n", label, z->pc, want);
@@ -224,9 +221,9 @@ static void check_pc(const char *label, z80 *z, uint16_t want) {
    in time order they are 4,5,3,4 (read at 9, OUT at 12); the Zilog
    instruction list prints 4,5,4,3, which transposes the 3 T read and the
    4 T port write against the per-T trace, so the trace wins here. The
-   interrupt acknowledges have no INTA callback in this core (the first
-   byte comes from z80_gen_int, follow-on bytes from im0_bus or plain
-   reads), hence the negative response entries. */
+   interrupt acknowledges run one I/O callback each (the first byte
+   from the staged answer, follow-on bytes likewise), so their rows
+   carry the acknowledge as a bus cycle. */
 static void check_trace(const char *label, z80 *z, const int *rows, unsigned nrows) {
   unsigned total = 0, nbus = 0;
   for (unsigned i = 0; i < nrows; ++i) {
@@ -757,31 +754,23 @@ static void ix_d_n_case(void) {
 }
 
 /* IM 0 with a prefix byte in two steps. The acknowledge step runs the
-   NOP off the bus, takes the interrupt (first INTA, internal) and the
-   prefix itself (own M1 fetch): 4,-6 with the pc past the NOP. The
+   NOP off the bus, takes the interrupt (first INTA bus cycle) and the
+   prefix itself (own M1 fetch): 4,6 with the pc past the NOP. The
    follow-on step fetches the prefixed opcode through the second INTA
-   and runs the body off the frozen bus: the INTA has no callback and
-   RLC/NEG touch no memory, so only the T-vs-cost delta is pinned, with
-   pc frozen and iff1 cleared by the acknowledge. */
-static uint8_t im0_follow;
-static uint8_t im0_bus_override(z80 *z, uint16_t pc, z80_im0_cycle_t cycle) {
-  (void)z;
-  (void)pc;
-  (void)cycle;
-  return im0_follow;
-}
-
+   bus cycle and runs the body off the frozen bus: RLC/NEG touch no
+   memory, so only the T-vs-cost delta is pinned there, with pc frozen
+   and iff1 cleared by the acknowledge. */
 static void im0_prefix_cases(void) {
-  static const int ack_rows[] = {4, -6};
+  static const int ack_rows[] = {4, 6};
   z80 z;
   set_base(&z);
-  z.im0_bus = im0_bus_override;
   z.interrupt_mode = 0;
   z.iff1 = 1;
-  im0_follow = 0x00;
+  ack_byte = 0xCB;
+  ack_follow_byte = 0x00;
   uint8_t code_cb[1] = {0x00};
   load_bytes(code_cb, 1);
-  z80_gen_int(&z, 0xCB);
+  z80_gen_int(&z);
   begin_step(&z);
   z80_step(&z);
   end_step("im0 cb 00 ack", &z);
@@ -789,16 +778,16 @@ static void im0_prefix_cases(void) {
   check_trace("im0 cb 00 ack", &z, ack_rows, 2);
   begin_step(&z);
   z80_step(&z);
-  end_step_quiet("im0 cb 00", &z);
+  end_step("im0 cb 00", &z);
   check_pc("im0 cb 00", &z, 0x1001);
   set_base(&z);
-  z.im0_bus = im0_bus_override;
   z.interrupt_mode = 0;
   z.iff1 = 1;
-  im0_follow = 0x44;
+  ack_byte = 0xED;
+  ack_follow_byte = 0x44;
   uint8_t code_ed[1] = {0x00};
   load_bytes(code_ed, 1);
-  z80_gen_int(&z, 0xED);
+  z80_gen_int(&z);
   begin_step(&z);
   z80_step(&z);
   end_step("im0 ed 44 ack", &z);
@@ -806,7 +795,7 @@ static void im0_prefix_cases(void) {
   check_trace("im0 ed 44 ack", &z, ack_rows, 2);
   begin_step(&z);
   z80_step(&z);
-  end_step_quiet("im0 ed 44", &z);
+  end_step("im0 ed 44", &z);
   check_pc("im0 ed 44", &z, 0x1001);
   if (z.iff1) {
     printf("FAIL im0 prefix: iff1 still set after acknowledge\n");
@@ -893,16 +882,18 @@ static void cpc_table_cases(void) {
   z.timing = &z80_timing_cpc;
   z.iff1 = 1;
   z.interrupt_mode = 0;
+  ack_byte = 0x00;
   load_bytes(code_nop, 1);
-  z80_gen_int(&z, 0x00);
+  z80_gen_int(&z);
   begin_step(&z);
   cpc_t_check("cpc im0", &z, 10, 0x1001);
   set_base(&z);
   z.timing = &z80_timing_cpc;
   z.iff1 = 1;
   z.interrupt_mode = 1;
+  ack_byte = 0x00;
   load_bytes(code_nop, 1);
-  z80_gen_int(&z, 0x00);
+  z80_gen_int(&z);
   begin_step(&z);
   cpc_t_check("cpc im1", &z, 17, 0x0038);
   set_base(&z);
@@ -912,8 +903,9 @@ static void cpc_table_cases(void) {
   z.i = 0x12;
   ram[0x1234] = 0x78;
   ram[0x1235] = 0x56;
+  ack_byte = 0x34;
   load_bytes(code_nop, 1);
-  z80_gen_int(&z, 0x34);
+  z80_gen_int(&z);
   begin_step(&z);
   cpc_t_check("cpc im2", &z, 23, 0x5678);
   if (z.iff1) {
@@ -924,10 +916,9 @@ static void cpc_table_cases(void) {
 
 /* The acknowledge modes the test drives: NMI, IM0, IM1, IM2. A NOP runs
    first, then the acknowledge; the IM0 byte is a NOP so nothing else
-   executes. Rows start with the NOP's 4 T fetch; the acknowledge
-   response itself emits no callback (the first byte comes from
-   z80_gen_int), then come the stack pushes and, for IM2, the two
-   vector-table reads. */
+   executes. Rows start with the NOP's 4 T fetch; the acknowledge is
+   one 6 T bus cycle (its byte from the staged answer), then come the
+   stack pushes and, for IM2, the two vector-table reads. */
 enum ack_kind { ACK_NMI, ACK_IM0, ACK_IM1, ACK_IM2 };
 
 static void ack_case(const char *label, enum ack_kind kind, uint16_t want_pc,
@@ -945,9 +936,11 @@ static void ack_case(const char *label, enum ack_kind kind, uint16_t want_pc,
       z.i = 0x12;
       ram[0x1234] = 0x78;
       ram[0x1235] = 0x56;
-      z80_gen_int(&z, 0x34);
+      ack_byte = 0x34;
+      z80_gen_int(&z);
     } else {
-      z80_gen_int(&z, 0x00);
+      ack_byte = 0x00;
+      z80_gen_int(&z);
     }
   }
   begin_step(&z);
@@ -964,13 +957,13 @@ static void ack_case(const char *label, enum ack_kind kind, uint16_t want_pc,
 static void ack_cases(void) {
   /* Totals match Young §5: NMI 4+11, IM0 4+2+4, IM1 4+13, IM2 4+19. */
   static const int nmi_rows[] = {4, -5, 3, 3};
-  static const int im0_rows[] = {4, -6};
-  static const int im1_rows[] = {4, -7, 3, 3};
-  static const int im2_rows[] = {4, -7, 3, 3, 3, 3};
+  static const int im0_rows[] = {4, 6};
+  static const int im1_rows[] = {4, 6, -1, 3, 3};
+  static const int im2_rows[] = {4, 6, -1, 3, 3, 3, 3};
   ack_case("nmi", ACK_NMI, 0x0066, nmi_rows, 4);
   ack_case("im0", ACK_IM0, 0x1001, im0_rows, 2);
-  ack_case("im1", ACK_IM1, 0x0038, im1_rows, 4);
-  ack_case("im2", ACK_IM2, 0x5678, im2_rows, 6);
+  ack_case("im1", ACK_IM1, 0x0038, im1_rows, 5);
+  ack_case("im2", ACK_IM2, 0x5678, im2_rows, 7);
 }
 
 /* Undefined ED opcodes run as two-byte NOPs under the CPC table: 2 us
