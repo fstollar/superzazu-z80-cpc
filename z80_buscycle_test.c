@@ -63,24 +63,24 @@ static void maybe_hold(z80 *cpu)
   }
 }
 
-static uint8_t read_byte(void *user_data, uint16_t addr, z80_read_kind_t kind)
+static uint8_t memory_read(void *user_data, const z80_bus_cycle_t *cycle)
 {
   (void)user_data;
   z80 *cpu = active_cpu;
   maybe_hold(cpu);
-  uint8_t v = ram[addr];
-  (void)kind;
-  record('R', addr, 0, v, cpu);
+  uint8_t v = ram[cycle->address];
+  record('R', cycle->address, 0, v, cpu);
   return v;
 }
 
-static void write_byte(void *user_data, uint16_t addr, uint8_t value)
+static uint8_t memory_write(void *user_data, const z80_bus_cycle_t *cycle)
 {
   (void)user_data;
   z80 *cpu = active_cpu;
   maybe_hold(cpu);
-  record('W', addr, value, 0, cpu);
-  ram[addr] = value;
+  record('W', cycle->address, cycle->data_out, 0, cpu);
+  ram[cycle->address] = cycle->data_out;
+  return 0;
 }
 
 /* The one I/O callback: an IO read returns 0x42, an IO write records
@@ -142,10 +142,11 @@ static uint8_t im0_bus(z80 *cpu, uint16_t pc, z80_im0_cycle_t cycle)
   return ram[pc];
 }
 
-static void refresh_cycle(void *userdata, uint16_t refresh_address)
+static uint8_t refresh(void *userdata, const z80_bus_cycle_t *cycle)
 {
   (void)userdata;
-  record('F', refresh_address, 0, 0, active_cpu);
+  record('F', cycle->address, 0, 0, active_cpu);
+  return 0;
 }
 
 static int failures;
@@ -154,12 +155,12 @@ static void set_base(z80 *z)
 {
   memset(ram, 0, sizeof(ram));
   z80_init(z);
-  z->read_byte = read_byte;
-  z->write_byte = write_byte;
+  z->memory_read = memory_read;
+  z->memory_write = memory_write;
   z->io_request = io_request;
   z->int_ack = int_ack;
   z->im0_bus = im0_bus;
-  z->refresh_cycle = refresh_cycle;
+  z->refresh = refresh;
   z->userdata = 0;
   z->pc = 0x1000;
   z->sp = 0xF000;

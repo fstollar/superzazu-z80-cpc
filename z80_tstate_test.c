@@ -60,21 +60,21 @@ static unsigned long step_t_base;
 static unsigned event_start[MAX_EVENTS];
 static unsigned event_count;
 
-static uint8_t read_byte(void *user_data, uint16_t addr, z80_read_kind_t kind) {
+static uint8_t memory_read(void *user_data, const z80_bus_cycle_t *cycle) {
   (void)user_data;
-  (void)kind;
   if (event_count < MAX_EVENTS)
     event_start[event_count++] =
-        (unsigned)(CALLBACK_BUS_CYCLE_START(active_cpu) - step_t_base);
-  return ram[addr];
+        (unsigned)(cycle->first_tstate - step_t_base);
+  return ram[cycle->address];
 }
 
-static void write_byte(void *user_data, uint16_t addr, uint8_t value) {
+static uint8_t memory_write(void *user_data, const z80_bus_cycle_t *cycle) {
   (void)user_data;
   if (event_count < MAX_EVENTS)
     event_start[event_count++] =
-        (unsigned)(CALLBACK_BUS_CYCLE_START(active_cpu) - step_t_base);
-  ram[addr] = value;
+        (unsigned)(cycle->first_tstate - step_t_base);
+  ram[cycle->address] = cycle->data_out;
+  return 0;
 }
 
 static uint8_t io_request(void *user_data, const z80_bus_cycle_t *cycle) {
@@ -90,8 +90,8 @@ static int failures;
 static void set_base(z80 *z) {
   memset(ram, 0, sizeof(ram));
   z80_init(z);
-  z->read_byte = read_byte;
-  z->write_byte = write_byte;
+  z->memory_read = memory_read;
+  z->memory_write = memory_write;
   z->io_request = io_request;
   z->userdata = 0;
   z->pc = 0x1000;
