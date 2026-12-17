@@ -33,9 +33,9 @@ struct event {
   unsigned addr;
   unsigned data_out; /* writes and OUTs; 0 otherwise */
   unsigned data_in;  /* reads and INs; INTA byte for A; 0 otherwise */
-  unsigned bus_cycle_start_tstate; /* bus_cycle_start, step-relative */
-  unsigned sample;   /* wait_sample_t, step-relative */
-  unsigned origin;   /* step_m1_sample_tstate, absolute (0-based per program) */
+  unsigned bus_cycle_start_tstate; /* cycle.first_tstate, step-relative */
+  unsigned sample;   /* cycle.wait_sample_tstate, step-relative */
+  unsigned origin;   /* cycle.step_first_sample_tstate, absolute (0-based per program) */
 };
 
 static struct event events[MAX_EVENTS];
@@ -49,9 +49,9 @@ static void record(char kind, unsigned addr, unsigned data_out, unsigned data_in
     e->addr = addr;
     e->data_out = data_out;
     e->data_in = data_in;
-    e->bus_cycle_start_tstate = (unsigned)(cpu->bus_cycle_start - step_entry_tstate);
-    e->sample = (unsigned)(cpu->wait_sample_t - step_entry_tstate);
-    e->origin = (unsigned)cpu->step_m1_sample_tstate;
+    e->bus_cycle_start_tstate = (unsigned)(cpu->cycle.first_tstate - step_entry_tstate);
+    e->sample = (unsigned)(cpu->cycle.wait_sample_tstate - step_entry_tstate);
+    e->origin = (unsigned)cpu->cycle.step_first_sample_tstate;
   }
 }
 
@@ -83,17 +83,34 @@ static void write_byte(void *user_data, uint16_t addr, uint8_t value)
   ram[addr] = value;
 }
 
-static uint8_t port_in(z80 *cpu, uint16_t port)
-{
-  maybe_hold(cpu);
-  record('I', port, 0, 0x42, cpu);
-  return 0x42;
-}
+/* The one I/O callback: an IO read returns 0x42, an IO write records
+ * data_out. The strobe windows read off the record must match the cycle's
+ * own T fields after the hold, so the moved sample slot is what the
+ * windows are built from. */
+static int window_failures;
 
-static void port_out(z80 *cpu, uint16_t port, uint8_t value)
+static uint8_t io_request(void *user_data, const z80_bus_cycle_t *cycle)
 {
+  (void)user_data;
+  z80 *cpu = active_cpu;
   maybe_hold(cpu);
-  record('O', port, value, 0, cpu);
+  int is_write = (cycle->lines_low & Z80_LINE_WR) != 0;
+  record(is_write ? 'O' : 'I', cycle->address, is_write ? cycle->data_out : 0,
+      is_write ? 0 : 0x42, cpu);
+  {
+    z80_strobe_window_t iorq = z80_iorq_window(cycle);
+    z80_strobe_window_t wr = z80_write_window(cycle);
+    unsigned long t = cycle->first_tstate;
+    unsigned long smp = cycle->wait_sample_tstate;
+    if (iorq.begin_half_tstates != 2 * t + 2 || iorq.end_half_tstates != 2 * smp + 3 ||
+        wr.begin_half_tstates != 2 * t + 3 || wr.end_half_tstates != 2 * smp + 3) {
+      printf("FAIL window %s addr %04X: iorq [%lu,%lu) wr [%lu,%lu), t=%lu sample=%lu\n",
+          is_write ? "OUT" : "IN", cycle->address, iorq.begin_half_tstates,
+          iorq.end_half_tstates, wr.begin_half_tstates, wr.end_half_tstates, t, smp);
+      ++window_failures;
+    }
+  }
+  return is_write ? 0 : 0x42;
 }
 
 /* Staged IM 0 follow-on bytes (-1: plain NOP). Reset per program. */
@@ -139,8 +156,7 @@ static void set_base(z80 *z)
   z80_init(z);
   z->read_byte = read_byte;
   z->write_byte = write_byte;
-  z->port_in = port_in;
-  z->port_out = port_out;
+  z->io_request = io_request;
   z->int_ack = int_ack;
   z->im0_bus = im0_bus;
   z->refresh_cycle = refresh_cycle;
@@ -275,7 +291,7 @@ static void begin_step(z80 *z)
   active_cpu = z;
   hold_fired = 0;
   step_entry_tstate = z->t_counter;
-  step_origin = (unsigned)z->step_m1_sample_tstate;
+  step_origin = (unsigned)z->cycle.step_first_sample_tstate;
   (void)step_origin;
 }
 
@@ -463,6 +479,7 @@ int main(void)
       }
     }
   }
+  failures += window_failures;
   if (failures == 0)
     printf("buscycle: all ledger lines match\n");
   else
