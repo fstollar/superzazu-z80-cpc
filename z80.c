@@ -1080,7 +1080,7 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
     z->ld_a_ir_late_pv = 0;
 
     switch (z->interrupt_mode) {
-    case 0:
+    case 0: {
       // The first byte is read in the INTA M1 cycle, through the I/O
       // callback. PC stays frozen at its pre-interrupt value for the
       // whole instruction; bytes after the first are follow-on INTA
@@ -1123,6 +1123,7 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
         z->cyc += (align_free_slot(z->t_counter + 1, ack_free_phase) -
             ack_start_slot) / 4;
       break;
+    }
 
     case 1: {
       const uint8_t im1_r_before = z->r;
