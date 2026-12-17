@@ -141,8 +141,15 @@ typedef enum {
 } z80_accept_t;
 
 struct z80 {
-  uint8_t (*read_byte)(void*, uint16_t, z80_read_kind_t);
-  void (*write_byte)(void*, uint16_t, uint8_t);
+  // Memory read and write cycles, one record each: the address, the byte
+  // driven on a write, and the read's purpose (opcode fetch, operand,
+  // vector read, plain data) ride in the record. A memory read's return
+  // value is the byte read. Both must be set before the first access runs.
+  z80_bus_cycle_fn memory_read;
+  z80_bus_cycle_fn memory_write;
+  // A plain byte peek for the debug output, outside any bus cycle: at the
+  // caller's address, with no timing. NULL (the default) reads no bytes.
+  uint8_t (*debug_peek)(void* userdata, uint16_t addr);
   // The one I/O callback, for every IN and OUT: the cycle record says
   // which (the WR line bit separates them) and carries the port address
   // and, for a write, the byte driven. An IO read's return value is the
@@ -163,19 +170,19 @@ struct z80 {
   // (n, nn, d), which is a normal memory read. pc is the frozen
   // pre-interrupt PC: it is never advanced while the instruction runs.
   // NULL (the default): INTA reads 0xFF (nobody drives the bus); READ is an
-  // ordinary memory read at the frozen PC through read_byte with
+  // ordinary memory read at the frozen PC through the memory read with
   // Z80_READ_OPERAND, which is what plain memory answers when no device
   // overrides the read. A DD/FD run with no end never ends the
   // acknowledge either: each follow-on prefix is another INTA cycle with
   // pc still frozen, the same as the hardware.
   uint8_t (*im0_bus)(z80*, uint16_t pc, z80_im0_cycle_t cycle);
   // The refresh cycle that ends every M1 cycle: called once the M1 cycle's
-  // read part is done, with the address the CPU drives in T3 and T4 (I on the
-  // high byte, the refresh counter as it stood before this cycle's increment
-  // on the low byte). The cycle record still names the M1 cycle: its T3
-  // is the WAIT sample slot plus one. NULL (the default) skips
-  // the call.
-  void (*refresh_cycle)(void* userdata, uint16_t refresh_address);
+  // read part is done and the record has been repointed at the refresh
+  // cycle: its address is what the CPU drives in T3 and T4 (I on the high
+  // byte, the refresh counter as it stood before this cycle's increment on
+  // the low byte), and its T-states are the M1 cycle's. NULL (the default)
+  // skips the call.
+  z80_bus_cycle_fn refresh;
   // The HALT output pin: called when the pin changes level, never otherwise.
   // low is the new level (true: halted). edge_half_tstates is the falling
   // clock edge that changes the pin, in half-T counts (two per T-state, as

@@ -51,6 +51,19 @@ static inline void begin_cycle(z80* const z, uint8_t lines_low, uint16_t address
   z->cycle.first_tstate = z->t_counter;
 }
 
+// Repoints the record at the refresh cycle that ends an M1 or acknowledge
+// cycle: the address the CPU drives in T3 and T4 (I on the high byte, the
+// refresh counter as it stood before this cycle's increment on the low
+// byte). The T-states stay the fetch's. r_before is that counter value.
+static inline void issue_refresh(z80* const z, uint8_t r_before) {
+  z->cycle.lines_low = Z80_CYCLE_REFRESH;
+  z->cycle.address = (uint16_t)((z->i << 8) | r_before);
+  z->cycle.data_out = 0;
+  z->cycle.read_purpose = Z80_READ_DATA;
+  if (z->refresh != NULL)
+    z->refresh(z->userdata, &z->cycle);
+}
+
 // The WAIT mask's single free phase (0-3), or 4 when the mask leaves zero
 // or several phases free. Only a waveform with exactly one free phase can
 // pace derivation; anything else (including mask 0, which stretches
@@ -102,8 +115,7 @@ static inline void inta(z80* const z, uint8_t r_before) {
   begin_cycle(z, Z80_CYCLE_INTERRUPT_ACKNOWLEDGE, z->pc, 0, Z80_READ_DATA);
   apply_sampled_waits(z, z->t_counter + 3);
   z->t_counter += 6;
-  if (z->refresh_cycle != NULL)
-    z->refresh_cycle(z->userdata, (uint16_t)((z->i << 8) | r_before));
+  issue_refresh(z, r_before);
 }
 
 static inline uint8_t rb(z80* const z, uint16_t addr) {
@@ -112,7 +124,7 @@ static inline uint8_t rb(z80* const z, uint16_t addr) {
   begin_cycle(z, Z80_CYCLE_MEMORY_READ, addr, 0, Z80_READ_DATA);
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 3;
-  return z->read_byte(z->userdata, addr, Z80_READ_DATA);
+  return z->memory_read(z->userdata, &z->cycle);
 }
 
 // vector-table read during IM2 acknowledge: the same 3 T bus cycle as
@@ -121,7 +133,7 @@ static inline uint8_t rb_im2(z80* const z, uint16_t addr) {
   begin_cycle(z, Z80_CYCLE_MEMORY_READ, addr, 0, Z80_READ_IM2_VECTOR);
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 3;
-  return z->read_byte(z->userdata, addr, Z80_READ_IM2_VECTOR);
+  return z->memory_read(z->userdata, &z->cycle);
 }
 
 static inline void wb(z80* const z, uint16_t addr, uint8_t val) {
@@ -129,7 +141,7 @@ static inline void wb(z80* const z, uint16_t addr, uint8_t val) {
   begin_cycle(z, Z80_CYCLE_MEMORY_WRITE, addr, val, Z80_READ_DATA);
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 3;
-  z->write_byte(z->userdata, addr, val);
+  z->memory_write(z->userdata, &z->cycle);
 }
 
 static inline uint16_t rw(z80* const z, uint16_t addr) {
@@ -176,12 +188,14 @@ static inline uint8_t nextb(z80* const z) {
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 3;
     return z->im0_bus ? z->im0_bus(z, z->pc, Z80_IM0_READ)
-                      : z->read_byte(z->userdata, z->pc, Z80_READ_OPERAND);
+                      : z->memory_read(z->userdata, &z->cycle);
   }
   begin_cycle(z, Z80_CYCLE_MEMORY_READ, z->pc, 0, Z80_READ_OPERAND);
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 3;
-  return z->read_byte(z->userdata, z->pc++, Z80_READ_OPERAND);
+  const uint8_t byte = z->memory_read(z->userdata, &z->cycle);
+  z->pc += 1;
+  return byte;
 }
 
 static inline uint16_t nextw(z80* const z) {
@@ -195,13 +209,13 @@ static inline uint16_t nextw(z80* const z) {
     z->t_counter += 3;
     const uint8_t lo = z->im0_bus
         ? z->im0_bus(z, z->pc, Z80_IM0_READ)
-        : z->read_byte(z->userdata, z->pc, Z80_READ_OPERAND);
+        : z->memory_read(z->userdata, &z->cycle);
     begin_cycle(z, Z80_CYCLE_MEMORY_READ, z->pc, 0, Z80_READ_OPERAND);
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 3;
     const uint8_t hi = z->im0_bus
         ? z->im0_bus(z, z->pc, Z80_IM0_READ)
-        : z->read_byte(z->userdata, z->pc, Z80_READ_OPERAND);
+        : z->memory_read(z->userdata, &z->cycle);
     return (uint16_t)((hi << 8) | lo);
   }
   const uint8_t lo = nextb(z);
@@ -226,9 +240,9 @@ static inline uint8_t fetchb(z80* const z) {
   begin_cycle(z, Z80_CYCLE_OPCODE_FETCH, z->pc, 0, Z80_READ_M1);
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 4;
-  const uint8_t fetched = z->read_byte(z->userdata, z->pc++, Z80_READ_M1);
-  if (z->refresh_cycle != NULL)
-    z->refresh_cycle(z->userdata, (uint16_t)((z->i << 8) | z->r));
+  const uint8_t fetched = z->memory_read(z->userdata, &z->cycle);
+  z->pc += 1;
+  issue_refresh(z, z->r);
   return fetched;
 }
 
@@ -1018,8 +1032,7 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
     begin_cycle(z, Z80_CYCLE_OPCODE_FETCH, z->pc, 0, Z80_READ_M1);
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 4;
-    if (z->refresh_cycle != NULL)
-      z->refresh_cycle(z->userdata, (uint16_t)((z->i << 8) | nmi_r_before));
+    issue_refresh(z, nmi_r_before);
     if (!ack_derived)
       z->cyc += z->timing->nmi_ack;
     call(z, 0x66);
@@ -1186,17 +1199,18 @@ static inline void process_interrupts(z80* const z) {
 }
 
 // MARK: interface
-// initialises a z80 struct. Note that read_byte, write_byte, io_request
-// and userdata must be manually set by the user afterwards.
+// initialises a z80 struct. Note that memory_read, memory_write,
+// io_request and userdata must be manually set by the user afterwards.
 void z80_init(z80* const z) {
-  z->read_byte = NULL;
-  z->write_byte = NULL;
+  z->memory_read = NULL;
+  z->memory_write = NULL;
+  z->debug_peek = NULL;
   z->io_request = NULL;
   z->int_ack = NULL;
   z->int_check_by_host = false;
   z->im0_bus = NULL;
   z->im0_active = 0;
-  z->refresh_cycle = NULL;
+  z->refresh = NULL;
   z->halt_line = NULL;
   z->userdata = NULL;
 
@@ -1333,9 +1347,8 @@ __attribute__((always_inline)) inline void z80_step(z80* const z) {
     begin_cycle(z, Z80_CYCLE_OPCODE_FETCH, z->pc, 0, Z80_READ_HALT_M1);
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 4;
-    (void)z->read_byte(z->userdata, z->pc, Z80_READ_HALT_M1);
-    if (z->refresh_cycle != NULL)
-      z->refresh_cycle(z->userdata, (uint16_t)((z->i << 8) | z->r));
+    (void)z->memory_read(z->userdata, &z->cycle);
+    issue_refresh(z, z->r);
     exec_opcode(z, 0x00);
   } else if (z->pending_prefix == Z80_PREFIX_DDCB ||
       z->pending_prefix == Z80_PREFIX_FDCB) {
@@ -1463,12 +1476,11 @@ void z80_debug_output(z80* const z) {
       z->ix, z->iy, z->i, z->r);
 
   printf("\t(%02X %02X %02X %02X), cyc: %lu\n",
-      // debug -- trace peeks, never real bus cycles; tagged so
-      // the host's read-before-write check (data/im2_vector only) skips them.
-      z->read_byte(z->userdata, z->pc, Z80_READ_DEBUG),
-      z->read_byte(z->userdata, z->pc + 1, Z80_READ_DEBUG),
-      z->read_byte(z->userdata, z->pc + 2, Z80_READ_DEBUG),
-      z->read_byte(z->userdata, z->pc + 3, Z80_READ_DEBUG), z->cyc);
+      // debug -- peeks at the next four bytes, never bus cycles.
+      z->debug_peek ? z->debug_peek(z->userdata, z->pc) : 0,
+      z->debug_peek ? z->debug_peek(z->userdata, z->pc + 1) : 0,
+      z->debug_peek ? z->debug_peek(z->userdata, z->pc + 2) : 0,
+      z->debug_peek ? z->debug_peek(z->userdata, z->pc + 3) : 0, z->cyc);
 }
 
 // function to call when an NMI is to be serviced
