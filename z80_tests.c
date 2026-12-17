@@ -56,6 +56,7 @@ static int load_file(const char* filename, uint16_t addr) {
 }
 
 static uint8_t in(z80* const z, uint16_t port) {
+  (void)port;
   uint8_t operation = z->c;
 
   // print a character stored in E
@@ -74,6 +75,9 @@ static uint8_t in(z80* const z, uint16_t port) {
 }
 
 static void out(z80* const z, uint16_t port, uint8_t val) {
+  (void)z;
+  (void)port;
+  (void)val;
   test_finished = 1;
 }
 
@@ -94,14 +98,38 @@ static void record_out(z80* const z, uint16_t port, uint8_t val) {
   out_count += 1;
 }
 
+/* The one I/O callback most tests install: a write runs out() /
+ * record_out() on the record's port and byte, a read answers through
+ * in() on the CPU the install site recorded. The WR line bit separates
+ * the two. */
+static z80 *io_cpu;
+
+static uint8_t io_request_test(void *userdata, const z80_bus_cycle_t *cycle) {
+  (void)userdata;
+  if ((cycle->lines_low & Z80_LINE_WR) != 0) {
+    out(io_cpu, cycle->address, cycle->data_out);
+    return 0;
+  }
+  return in(io_cpu, cycle->address);
+}
+
+static uint8_t io_request_record(void *userdata, const z80_bus_cycle_t *cycle) {
+  (void)userdata;
+  if ((cycle->lines_low & Z80_LINE_WR) != 0) {
+    record_out(io_cpu, cycle->address, cycle->data_out);
+    return 0;
+  }
+  return 0xFF;
+}
+
 static int check_out_port(const char* name, uint8_t opcode, uint16_t bc,
     uint16_t expected_port, uint16_t expected_memptr) {
   z80 z;
   z80_init(&z);
   z.read_byte = rb;
   z.write_byte = wb;
-  z.port_in = in;
-  z.port_out = record_out;
+  z.io_request = io_request_record;
+  io_cpu = &z;
   memset(memory, 0, MEMORY_SIZE);
   memory[0x0000] = 0xED;
   memory[0x0001] = opcode;
@@ -162,8 +190,8 @@ static int check_in_memptr(const char* name, uint8_t opcode, uint16_t bc,
   z80_init(&z);
   z.read_byte = rb;
   z.write_byte = wb;
-  z.port_in = in;
-  z.port_out = out;
+  z.io_request = io_request_test;
+  io_cpu = &z;
   memset(memory, 0, MEMORY_SIZE);
   memory[0x0000] = 0xED;
   memory[0x0001] = opcode;
@@ -215,8 +243,8 @@ static int check_memptr(const char* name, const uint8_t* code, int len,
   z80_init(&z);
   z.read_byte = rb;
   z.write_byte = wb;
-  z.port_in = in;
-  z.port_out = out;
+  z.io_request = io_request_test;
+  io_cpu = &z;
   memset(memory, 0, MEMORY_SIZE);
   memcpy(memory, code, (size_t)len);
   memory[hl] = at_hl;
@@ -324,8 +352,8 @@ static int check_blockxy(const char* name, const uint8_t* code, uint16_t addr,
   z80_init(&z);
   z.read_byte = rb;
   z.write_byte = wb;
-  z.port_in = in;
-  z.port_out = out;
+  z.io_request = io_request_test;
+  io_cpu = &z;
   memset(memory, 0, MEMORY_SIZE);
   memcpy(&memory[addr], code, 2);
   memory[hl] = at_hl;
@@ -467,6 +495,15 @@ static void ioflags_out(z80* const z, uint16_t port, uint8_t val) {
   ioflags_port_count += 1;
 }
 
+static uint8_t ioflags_request(void *userdata, const z80_bus_cycle_t *cycle) {
+  (void)userdata;
+  if ((cycle->lines_low & Z80_LINE_WR) != 0) {
+    ioflags_out(io_cpu, cycle->address, cycle->data_out);
+    return 0;
+  }
+  return ioflags_in(io_cpu, cycle->address);
+}
+
 // Runs one I/O block step at `addr` and checks the full F byte, the PC,
 // and that exactly one port access happened. The data byte comes from the
 // port for the IN pair (ioflags_port_val) and from memory at HL for the
@@ -478,8 +515,7 @@ static int check_ioflag(const char* name, const uint8_t* code, uint16_t addr,
   z80_init(&z);
   z.read_byte = rb;
   z.write_byte = wb;
-  z.port_in = ioflags_in;
-  z.port_out = ioflags_out;
+  z.io_request = ioflags_request;
   memset(memory, 0, MEMORY_SIZE);
   memcpy(&memory[addr], code, 2);
   memory[hl] = at_hl;
@@ -626,8 +662,8 @@ static void init_ei_cpu(z80* const z) {
   z80_init(z);
   z->read_byte = rb;
   z->write_byte = wb;
-  z->port_in = in;
-  z->port_out = out;
+  z->io_request = io_request_test;
+  io_cpu = z;
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
   z->pc = 0;
   z->sp = 0xF000;
@@ -922,8 +958,8 @@ static void init_stray_r_cpu(z80* const z) {
   z80_init(z);
   z->read_byte = rb;
   z->write_byte = wb;
-  z->port_in = in;
-  z->port_out = out;
+  z->io_request = io_request_test;
+  io_cpu = z;
   z80_set_timing(z, &z80_timing_cpc);
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
   z->pc = 0;
@@ -996,8 +1032,8 @@ static void init_chain_cpu(z80* const z) {
   z80_init(z);
   z->read_byte = rb;
   z->write_byte = wb;
-  z->port_in = in;
-  z->port_out = out;
+  z->io_request = io_request_test;
+  io_cpu = z;
   z80_set_timing(z, &z80_timing_cpc);
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
   z->pc = 0;
@@ -1142,8 +1178,8 @@ static void init_prefix_cpu(z80* const z) {
   z80_init(z);
   z->read_byte = rb;
   z->write_byte = wb;
-  z->port_in = in;
-  z->port_out = out;
+  z->io_request = io_request_test;
+  io_cpu = z;
   z80_set_timing(z, &z80_timing_cpc);
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
   z->pc = 0;
@@ -1805,8 +1841,8 @@ static void init_q_cpu(z80* const z) {
   z80_init(z);
   z->read_byte = rb;
   z->write_byte = wb;
-  z->port_in = in;
-  z->port_out = out;
+  z->io_request = io_request_test;
+  io_cpu = z;
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
   z->pc = 0;
   z->sp = 0xF000;
@@ -2082,8 +2118,8 @@ static int check_vendor_zero_init(void) {
   z.timing = &z80_timing_generic;
   z.read_byte = rb;
   z.write_byte = wb;
-  z.port_in = in;
-  z.port_out = out;
+  z.io_request = io_request_test;
+  io_cpu = &z;
   memset(memory, 0, MEMORY_SIZE);
   memory[0x0000] = 0x37; // scf
   z.pc = 0;
@@ -2273,7 +2309,7 @@ static int check_ed71_sends_zero(void) {
   z.b = 0x12;
   z.c = 0x34;
   z80_set_vendor(&z, Z80_VENDOR_ZILOG);
-  z.port_out = record_out;
+  z.io_request = io_request_record;
   out_count = 0;
   z80_step(&z); // ED prefix
   z80_step(&z); // out (c),0
@@ -2446,7 +2482,7 @@ static int check_ed71_sends_zero_nec(void) {
   z.b = 0x12;
   z.c = 0x34;
   z80_set_vendor(&z, Z80_VENDOR_NEC);
-  z.port_out = record_out;
+  z.io_request = io_request_record;
   out_count = 0;
   z80_step(&z); // ED prefix
   z80_step(&z); // out (c),0
@@ -2994,8 +3030,8 @@ static void init_push_cpu(z80* const z) {
   z80_init(z);
   z->read_byte = rb;
   z->write_byte = record_write;
-  z->port_in = in;
-  z->port_out = out;
+  z->io_request = io_request_test;
+  io_cpu = z;
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
   z->pc = 0;
   z->sp = 0x1000;
@@ -3110,7 +3146,7 @@ static struct {
   char kind; // 'M' M1 fetch, 'v' vector-table read, 'r' other read, 'w' write
   uint16_t addr;
   uint8_t val;
-  unsigned long start; // bus_cycle_start: the cycle's first T
+  unsigned long start; // the cycle record's first T
 } im2order_events[IM2ORDER_MAX_EVENTS];
 static int im2order_event_count;
 
@@ -3121,7 +3157,7 @@ static uint8_t im2order_rb(void* userdata, uint16_t addr, z80_read_kind_t kind) 
         kind == Z80_READ_IM2_VECTOR ? 'v' : (kind == Z80_READ_M1 ? 'M' : 'r');
     im2order_events[im2order_event_count].addr = addr;
     im2order_events[im2order_event_count].val = memory[addr];
-    im2order_events[im2order_event_count].start = z->bus_cycle_start;
+    im2order_events[im2order_event_count].start = z->cycle.first_tstate;
     im2order_event_count++;
   }
   return memory[addr];
@@ -3133,7 +3169,7 @@ static void im2order_wb(void* userdata, uint16_t addr, uint8_t val) {
     im2order_events[im2order_event_count].kind = 'w';
     im2order_events[im2order_event_count].addr = addr;
     im2order_events[im2order_event_count].val = val;
-    im2order_events[im2order_event_count].start = z->bus_cycle_start;
+    im2order_events[im2order_event_count].start = z->cycle.first_tstate;
     im2order_event_count++;
   }
   memory[addr] = val;
@@ -3152,8 +3188,8 @@ static int check_im2order(const char* name, uint8_t data, uint16_t vec_lo_addr,
   z80_init(&z);
   z.read_byte = im2order_rb;
   z.write_byte = im2order_wb;
-  z.port_in = in;
-  z.port_out = out;
+  z.io_request = io_request_test;
+  io_cpu = &z;
   z.userdata = &z;
   z.periodic_wait_mask = 0x0; // no stretching: absolute T below is exact
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
@@ -3268,8 +3304,8 @@ static int run_im2latch_test(void) {
   z80_init(&z);
   z.read_byte = rb;
   z.write_byte = im2latch_wb;
-  z.port_in = in;
-  z.port_out = out;
+  z.io_request = io_request_test;
+  io_cpu = &z;
   z.userdata = &z;
   z.int_ack = im2latch_ack;
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
@@ -3310,8 +3346,8 @@ static int check_cyc_source(const char* name, uint8_t opcode, z80_cyc_source_t s
   z80_init(&z);
   z.read_byte = rb;
   z.write_byte = wb;
-  z.port_in = in;
-  z.port_out = out;
+  z.io_request = io_request_test;
+  io_cpu = &z;
   memset(memory, 0, MEMORY_SIZE);
   memory[0x0000] = opcode;
   z.pc = 0;
@@ -3344,8 +3380,8 @@ static int check_wait_mask_no_free_phase_case(const char* name, int phase) {
     z80_init(&z);
     z.read_byte = rb;
     z.write_byte = wb;
-    z.port_in = in;
-    z.port_out = out;
+    z.io_request = io_request_test;
+    io_cpu = &z;
     z.pc = 0;
     z.periodic_wait_mask = 0xF;
     if (phase == 2)
@@ -3417,8 +3453,8 @@ static int check_wait_stretch_table(void) {
       z80_init(&z);
       z.read_byte = rb;
       z.write_byte = wb;
-      z.port_in = in;
-      z.port_out = out;
+      z.io_request = io_request_test;
+      io_cpu = &z;
       z.pc = 0;
       z.periodic_wait_mask = (uint8_t)mask;
       z.t_counter = (phase + 3) & 3; // sample slot (t_counter + 1) is phase
@@ -3430,14 +3466,14 @@ static int check_wait_stretch_table(void) {
             mask, phase, z.t_counter, t0 + 4 + expected);
         r += 1;
       }
-      if (z.wait_sample_t != t0 + 1 + expected) {
+      if (z.cycle.wait_sample_tstate != t0 + 1 + expected) {
         printf("*** ERROR wait stretch mask 0x%x phase %u: sample %lu (expected %lu)\n",
-            mask, phase, z.wait_sample_t, t0 + 1 + expected);
+            mask, phase, z.cycle.wait_sample_tstate, t0 + 1 + expected);
         r += 1;
       }
-      if (z.step_m1_sample_tstate != t0 + 1 + expected) {
+      if (z.cycle.step_first_sample_tstate != t0 + 1 + expected) {
         printf("*** ERROR wait stretch mask 0x%x phase %u: m1 slot %lu (expected %lu)\n",
-            mask, phase, z.step_m1_sample_tstate, t0 + 1 + expected);
+            mask, phase, z.cycle.step_first_sample_tstate, t0 + 1 + expected);
         r += 1;
       }
     }
@@ -3447,8 +3483,8 @@ static int check_wait_stretch_table(void) {
 }
 
 // The clear WAIT sample slot each bus-cycle kind samples at, seen live
-// inside the bus callbacks the same way the board sees it: bus_cycle_start
-// is the cycle's first T and wait_sample_t its clear sample slot. With no
+// inside the bus callbacks the same way the board sees it: the record's
+// first T and its clear WAIT sample slot. With no
 // WAIT mask asserted the offsets are M1, operand and data cycles at start
 // + 1 and port cycles at start + 2 (the acknowledge's start + 3 rides on
 // the acknowledge sighting checks above). The board stamps its free sample
@@ -3466,8 +3502,8 @@ static uint8_t record_sample_rb(void* userdata, uint16_t addr, z80_read_kind_t k
   z80* const z = (z80*)userdata;
   if (sample_count < 8) {
     sample_kinds[sample_count] = kind;
-    sample_buses[sample_count] = z->bus_cycle_start;
-    sample_slots[sample_count] = z->wait_sample_t;
+    sample_buses[sample_count] = z->cycle.first_tstate;
+    sample_slots[sample_count] = z->cycle.wait_sample_tstate;
     sample_count += 1;
   }
   return memory[addr];
@@ -3477,27 +3513,19 @@ static void record_sample_wb(void* userdata, uint16_t addr, uint8_t val) {
   z80* const z = (z80*)userdata;
   if (sample_count < 8) {
     sample_kinds[sample_count] = Z80_READ_DATA;
-    sample_buses[sample_count] = z->bus_cycle_start;
-    sample_slots[sample_count] = z->wait_sample_t;
+    sample_buses[sample_count] = z->cycle.first_tstate;
+    sample_slots[sample_count] = z->cycle.wait_sample_tstate;
     sample_count += 1;
   }
   memory[addr] = val;
 }
 
-static uint8_t record_sample_in(z80* const z, uint16_t port) {
-  (void)port;
-  sample_port_bus = z->bus_cycle_start;
-  sample_port_slot = z->wait_sample_t;
+static uint8_t record_sample_request(void *userdata, const z80_bus_cycle_t *cycle) {
+  (void)userdata;
+  sample_port_bus = cycle->first_tstate;
+  sample_port_slot = cycle->wait_sample_tstate;
   sample_port_count += 1;
   return 0xFF;
-}
-
-static void record_sample_out(z80* const z, uint16_t port, uint8_t val) {
-  (void)port;
-  (void)val;
-  sample_port_bus = z->bus_cycle_start;
-  sample_port_slot = z->wait_sample_t;
-  sample_port_count += 1;
 }
 
 static int check_sample_slots_case(const char* name, const uint8_t* prog, int len,
@@ -3507,8 +3535,7 @@ static int check_sample_slots_case(const char* name, const uint8_t* prog, int le
   z80_init(&z);
   z.read_byte = record_sample_rb;
   z.write_byte = record_sample_wb;
-  z.port_in = record_sample_in;
-  z.port_out = record_sample_out;
+  z.io_request = record_sample_request;
   z.userdata = &z;
   memset(memory, 0, MEMORY_SIZE);
   memcpy(memory, prog, (size_t)len);
@@ -3592,8 +3619,8 @@ static int run_cyc_source_test(void) {
     z80_init(&z);
     z.read_byte = rb;
     z.write_byte = wb;
-    z.port_in = in;
-    z.port_out = out;
+    z.io_request = io_request_test;
+    io_cpu = &z;
     memset(memory, 0, MEMORY_SIZE);
     memory[0x0000] = 0x00;
     memory[0x0001] = 0x00;
@@ -3622,10 +3649,14 @@ static int run_cyc_source_test(void) {
 // already covers the stretch, so a hold adds nothing more there.
 static unsigned hold_port_n = 0;
 
-static uint8_t hold_port_in(z80* const z, uint16_t port) {
-  (void)port;
+static uint8_t hold_port_request(void *userdata, const z80_bus_cycle_t *cycle) {
+  (void)userdata;
+  if ((cycle->lines_low & Z80_LINE_WR) != 0) {
+    out(io_cpu, cycle->address, cycle->data_out);
+    return 0;
+  }
   if (hold_port_n != 0)
-    z80_add_wait_states(z, hold_port_n);
+    z80_add_wait_states(io_cpu, hold_port_n);
   return 0xFF;
 }
 
@@ -3636,8 +3667,8 @@ static int check_table_hold(const char* name, const z80_timing_t* timing,
   z80_init(&z);
   z.read_byte = rb;
   z.write_byte = wb;
-  z.port_in = hold_port_in;
-  z.port_out = out;
+  z.io_request = hold_port_request;
+  io_cpu = &z;
   memset(memory, 0, MEMORY_SIZE);
   memory[0x0000] = 0xDB; // IN A,(n)
   memory[0x0001] = 0x34;
@@ -3661,8 +3692,8 @@ static unsigned long slots_in_a_n(unsigned mask, unsigned hold_n) {
   z80_init(&z);
   z.read_byte = rb;
   z.write_byte = wb;
-  z.port_in = hold_port_in;
-  z.port_out = out;
+  z.io_request = hold_port_request;
+  io_cpu = &z;
   memset(memory, 0, MEMORY_SIZE);
   memory[0x0000] = 0xDB; // IN A,(n)
   memory[0x0001] = 0x34;
@@ -3729,8 +3760,8 @@ static int ack_calls;
 
 static void record_ack(z80* const z) {
   ack_calls += 1;
-  ack_bus_start = z->bus_cycle_start;
-  ack_sample_t = z->wait_sample_t;
+  ack_bus_start = z->cycle.first_tstate;
+  ack_sample_t = z->cycle.wait_sample_tstate;
   ack_t_counter = z->t_counter;
 }
 
@@ -3738,8 +3769,8 @@ static void init_ack_cpu(z80* const z) {
   z80_init(z);
   z->read_byte = rb;
   z->write_byte = wb;
-  z->port_in = in;
-  z->port_out = out;
+  z->io_request = io_request_test;
+  io_cpu = z;
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
   z->pc = 0;
   z->sp = 0xF000;
@@ -3751,7 +3782,7 @@ static void init_ack_cpu(z80* const z) {
 }
 
 // Flag clear: the step accepts as before, and the hook runs inside the INTA
-// cycle: bus_cycle_start is its first T, wait_sample_t its clear WAIT sample
+// cycle: the record's first T and its clear WAIT sample slot
 // slot, and the T counter sits six T past the start. The mask-0xD row pins
 // the clear slot past a stretch; NMI never calls the hook.
 static int check_ack_sighting(const char* name, int mode, uint8_t data,
@@ -3889,15 +3920,15 @@ static int check_hostcheck_init(void) {
   z80 z;
   memset(&z, 0xA5, sizeof z);
   z80_init(&z);
-  if (z.step_m1_sample_tstate != 0) {
+  if (z.cycle.step_first_sample_tstate != 0) {
     printf("*** ERROR %s: sample slot %lu (want 0)\n",
-        name, z.step_m1_sample_tstate);
+        name, z.cycle.step_first_sample_tstate);
     return 1;
   }
   z.read_byte = rb;
   z.write_byte = wb;
-  z.port_in = in;
-  z.port_out = out;
+  z.io_request = io_request_test;
+  io_cpu = &z;
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
   z.pc = 0;
   z.sp = 0xF000;
@@ -3978,8 +4009,8 @@ static int equiv_calls;
 static void record_equiv(z80* const z) {
   equiv_calls += 1;
   equiv_cyc = z->cyc;
-  equiv_bus = z->bus_cycle_start;
-  equiv_ws = z->wait_sample_t;
+  equiv_bus = z->cycle.first_tstate;
+  equiv_ws = z->cycle.wait_sample_tstate;
   equiv_t = z->t_counter;
 }
 
@@ -3989,8 +4020,8 @@ static void setup_equiv(z80* const z, int mode, uint8_t data, uint8_t mask,
   z80_init(z);
   z->read_byte = rb;
   z->write_byte = wb;
-  z->port_in = in;
-  z->port_out = out;
+  z->io_request = io_request_test;
+  io_cpu = z;
   z->int_ack = record_equiv;
   memset(memory, 0, MEMORY_SIZE);
   memory[0x0000] = op;
@@ -4090,10 +4121,10 @@ static z80* strobe_cpu;
 static void strobe_record(char kind, z80* const z, uint16_t port) {
   if (strobe_event_count < STROBE_MAX_EVENTS) {
     strobe_events[strobe_event_count].kind = kind;
-    strobe_events[strobe_event_count].start = z->bus_cycle_start;
-    strobe_events[strobe_event_count].sample = z->wait_sample_t;
-    const z80_strobe_window_t iorq = z80_iorq_window(z);
-    const z80_strobe_window_t wr = z80_write_window(z);
+    strobe_events[strobe_event_count].start = z->cycle.first_tstate;
+    strobe_events[strobe_event_count].sample = z->cycle.wait_sample_tstate;
+    const z80_strobe_window_t iorq = z80_iorq_window(&z->cycle);
+    const z80_strobe_window_t wr = z80_write_window(&z->cycle);
     strobe_events[strobe_event_count].iorq_begin = iorq.begin_half_tstates;
     strobe_events[strobe_event_count].iorq_end = iorq.end_half_tstates;
     strobe_events[strobe_event_count].wr_begin = wr.begin_half_tstates;
@@ -4125,6 +4156,15 @@ static void strobe_out(z80* const z, uint16_t port, uint8_t val) {
   strobe_record('o', z, port);
 }
 
+static uint8_t strobe_request(void *userdata, const z80_bus_cycle_t *cycle) {
+  (void)userdata;
+  if ((cycle->lines_low & Z80_LINE_WR) != 0) {
+    strobe_out(io_cpu, cycle->address, cycle->data_out);
+    return 0;
+  }
+  return strobe_in(io_cpu, cycle->address);
+}
+
 // First free phase-1 slot at or after entry T plus one: mask 0xD leaves
 // only phase 1 free.
 static unsigned long strobe_slot_0xd(unsigned long entry) {
@@ -4143,8 +4183,8 @@ static int check_strobe_shape(const char* name, const uint8_t* bytes,
     z80_init(&z);
     z.read_byte = strobe_rb;
     z.write_byte = strobe_wb;
-    z.port_in = strobe_in;
-    z.port_out = strobe_out;
+    z.io_request = strobe_request;
+    io_cpu = &z;
     memset(memory, 0, MEMORY_SIZE);
     memcpy(memory + 0x1000, bytes, 8);
     z.pc = 0x1000;
@@ -4173,9 +4213,9 @@ static int check_strobe_shape(const char* name, const uint8_t* bytes,
       char pwhere[96];
       snprintf(pwhere, sizeof pwhere, "%s prefix mask=%X entry=%lu%s", name,
           masks[mi], pbase, derived ? " derived" : "");
-      if (z.step_m1_sample_tstate != pwant) {
+      if (z.cycle.step_first_sample_tstate != pwant) {
         printf("*** ERROR %s: sample slot %lu (want %lu)\n", pwhere,
-            z.step_m1_sample_tstate, pwant);
+            z.cycle.step_first_sample_tstate, pwant);
         failed = 1;
       }
       if (strobe_event_count != 1 || strobe_events[0].kind != 'm' ||
@@ -4196,9 +4236,9 @@ static int check_strobe_shape(const char* name, const uint8_t* bytes,
     char where[96];
     snprintf(where, sizeof where, "%s mask=%X entry=%lu%s", name,
         masks[mi], base, derived ? " derived" : "");
-    if (z.step_m1_sample_tstate != want_slot) {
+    if (z.cycle.step_first_sample_tstate != want_slot) {
       printf("*** ERROR %s: sample slot %lu (want %lu)\n", where,
-          z.step_m1_sample_tstate, want_slot);
+          z.cycle.step_first_sample_tstate, want_slot);
       failed = 1;
     }
     const size_t want_count = strlen(want_kinds);
@@ -4264,7 +4304,7 @@ static int check_strobe_shape(const char* name, const uint8_t* bytes,
         printf("*** ERROR %s: no port access for the literal row\n", where);
         failed = 1;
       } else {
-        const unsigned long origin = 2 * (z.step_m1_sample_tstate - 1);
+        const unsigned long origin = 2 * (z.cycle.step_first_sample_tstate - 1);
         const long got_begin = (long)(strobe_events[pi].iorq_begin - origin);
         const long got_end = (long)(strobe_events[pi].iorq_end - origin);
         if (got_begin != want_rel_begin || got_end != want_rel_end) {
@@ -4289,8 +4329,8 @@ static int check_strobe_ack_slot(void) {
     z80_init(&z);
     z.read_byte = strobe_rb;
     z.write_byte = strobe_wb;
-    z.port_in = strobe_in;
-    z.port_out = strobe_out;
+    z.io_request = strobe_request;
+    io_cpu = &z;
     memset(memory, 0, MEMORY_SIZE);
     memory[0x1000] = 0x00; // NOP, then the NMI acknowledge
     z.pc = 0x1000;
@@ -4303,9 +4343,9 @@ static int check_strobe_ack_slot(void) {
     z80_step(&z);
     const unsigned long want_slot =
         masks[mi] == 0 ? entry + 1 : strobe_slot_0xd(entry);
-    if (z.step_m1_sample_tstate != want_slot) {
+    if (z.cycle.step_first_sample_tstate != want_slot) {
       printf("*** ERROR nmi mask=%X entry=%lu: sample slot %lu (want %lu)\n",
-          masks[mi], entry, z.step_m1_sample_tstate, want_slot);
+          masks[mi], entry, z.cycle.step_first_sample_tstate, want_slot);
       failed = 1;
     }
   }
@@ -4325,8 +4365,8 @@ static int check_sample_slot_rows(void) {
     z80_init(&z);
     z.read_byte = strobe_rb;
     z.write_byte = strobe_wb;
-    z.port_in = strobe_in;
-    z.port_out = strobe_out;
+    z.io_request = strobe_request;
+    io_cpu = &z;
     memset(memory, 0, MEMORY_SIZE);
     memory[0x1000] = 0x00; // NOP
     z.pc = 0x1000;
@@ -4336,10 +4376,10 @@ static int check_sample_slot_rows(void) {
     strobe_cpu = &z;
     strobe_event_count = 0;
     z80_step(&z);
-    if (z.step_m1_sample_tstate != rows[ri].want) {
+    if (z.cycle.step_first_sample_tstate != rows[ri].want) {
       printf("*** ERROR slot mask=%X entry=%lu: slot %lu (want %lu)\n",
           rows[ri].mask, rows[ri].entry,
-          z.step_m1_sample_tstate, rows[ri].want);
+          z.cycle.step_first_sample_tstate, rows[ri].want);
       failed = 1;
     }
     if (strobe_event_count < 1 || strobe_events[0].kind != 'm' ||
@@ -4372,8 +4412,8 @@ static int check_im0_uses_bus(void) {
   z80_init(&z);
   z.read_byte = strobe_rb;
   z.write_byte = strobe_wb;
-  z.port_in = strobe_in;
-  z.port_out = strobe_out;
+  z.io_request = strobe_request;
+  io_cpu = &z;
   memset(memory, 0, MEMORY_SIZE);
   memory[0x1000] = 0xD3; // OUT (n),A: the port cycle addresses (A<<8)|n
   memory[0x1001] = 0x34;
@@ -4677,8 +4717,8 @@ static int check_halt_fetch(void) {
   z80_init(&z);
   z.read_byte = halt_fetch_rb;
   z.write_byte = wb;
-  z.port_in = in;
-  z.port_out = out;
+  z.io_request = io_request_test;
+  io_cpu = &z;
   z80_set_timing(&z, &z80_timing_cpc);
   memset(memory, 0, MEMORY_SIZE);
   memory[0x0000] = 0x76; // HALT
@@ -4705,12 +4745,12 @@ static int check_halt_fetch(void) {
       printf("*** ERROR %s step %d: halted %d pc %04X (want 1 0001)\n", name, i, z.halted, z.pc);
       return 1;
     }
-    if (z.bus_cycle_start != cycle_start) {
-      printf("*** ERROR %s step %d: bus start %lu (want %lu)\n", name, i, z.bus_cycle_start, cycle_start);
+    if (z.cycle.first_tstate != cycle_start) {
+      printf("*** ERROR %s step %d: bus start %lu (want %lu)\n", name, i, z.cycle.first_tstate, cycle_start);
       return 1;
     }
-    if (z.wait_sample_t != cycle_start + 1) {
-      printf("*** ERROR %s step %d: sample %lu (want %lu)\n", name, i, z.wait_sample_t, cycle_start + 1);
+    if (z.cycle.wait_sample_tstate != cycle_start + 1) {
+      printf("*** ERROR %s step %d: sample %lu (want %lu)\n", name, i, z.cycle.wait_sample_tstate, cycle_start + 1);
       return 1;
     }
     if (z.t_counter != want_t) {
@@ -4754,8 +4794,8 @@ static int run_haltfetch_test(void) {
 // MARK: refresh cycle
 // The refresh cycle ends every M1 cycle: one hook call per M1 with I on the
 // high byte and the refresh counter as it stood before this cycle's increment
-// on the low byte. The hook runs after the M1 read part, so bus_cycle_start
-// and wait_sample_t still name the M1 cycle: its T3 is the sample slot plus
+// on the low byte. The hook runs after the M1 read part, so the record
+// still names the M1 cycle: its T3 is the sample slot plus
 // one. Operand, data and vector-table reads never call it.
 #define REFRESH_MAX_CALLS 16
 static uint16_t refresh_addrs[REFRESH_MAX_CALLS];
@@ -4768,8 +4808,8 @@ static void record_refresh(void* userdata, uint16_t refresh_address) {
   (void)userdata;
   if (refresh_count < REFRESH_MAX_CALLS) {
     refresh_addrs[refresh_count] = refresh_address;
-    refresh_buses[refresh_count] = refresh_cpu->bus_cycle_start;
-    refresh_slots[refresh_count] = refresh_cpu->wait_sample_t;
+    refresh_buses[refresh_count] = refresh_cpu->cycle.first_tstate;
+    refresh_slots[refresh_count] = refresh_cpu->cycle.wait_sample_tstate;
     refresh_count += 1;
   }
 }
@@ -4778,8 +4818,8 @@ static void init_refresh_cpu(z80* const z) {
   z80_init(z);
   z->read_byte = rb;
   z->write_byte = wb;
-  z->port_in = in;
-  z->port_out = out;
+  z->io_request = io_request_test;
+  io_cpu = z;
   z->refresh_cycle = record_refresh;
   z80_set_timing(z, &z80_timing_cpc);
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
@@ -5016,8 +5056,8 @@ static void record_halt_line(void* userdata, bool low, unsigned long edge_half_t
   if (halt_line_calls < HALT_MAX_CALLS) {
     halt_line_levels[halt_line_calls] = low;
     halt_line_edges[halt_line_calls] = edge_half_tstates;
-    halt_line_buses[halt_line_calls] = halt_line_cpu->bus_cycle_start;
-    halt_line_slots[halt_line_calls] = halt_line_cpu->wait_sample_t;
+    halt_line_buses[halt_line_calls] = halt_line_cpu->cycle.first_tstate;
+    halt_line_slots[halt_line_calls] = halt_line_cpu->cycle.wait_sample_tstate;
     halt_line_samples[halt_line_calls] = halt_line_cpu->int_sample_point;
     halt_line_calls += 1;
   }
@@ -5027,8 +5067,8 @@ static void init_halt_cpu(z80* const z) {
   z80_init(z);
   z->read_byte = rb;
   z->write_byte = wb;
-  z->port_in = in;
-  z->port_out = out;
+  z->io_request = io_request_test;
+  io_cpu = z;
   z->halt_line = record_halt_line;
   z80_set_timing(z, &z80_timing_cpc);
   memset(memory, 0, MEMORY_SIZE); // NOPs everywhere
@@ -5168,8 +5208,8 @@ static int run_test(
   z80_init(z);
   z->read_byte = rb;
   z->write_byte = wb;
-  z->port_in = in;
-  z->port_out = out;
+  z->io_request = io_request_test;
+  io_cpu = z;
   memset(memory, 0, MEMORY_SIZE);
 
   if (load_file(filename, 0x100) != 0) {

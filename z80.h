@@ -49,6 +49,49 @@ typedef enum {
   Z80_READ_HALT_M1 = 5
 } z80_read_kind_t;
 
+// The bus lines a cycle drives, as a bit mask over the low bus lines.
+// A cycle's kind is the union of the lines it drives (the Z80_CYCLE_*
+// values below); a host tells a read from a write by the RD/WR bits.
+enum {
+  Z80_LINE_M1 = 1,    // /M1 low
+  Z80_LINE_MREQ = 2,  // /MREQ low
+  Z80_LINE_IORQ = 4,  // /IORQ low
+  Z80_LINE_RD = 8,    // /RD low
+  Z80_LINE_WR = 16,   // /WR low
+  Z80_LINE_RFSH = 32  // /RFSH low (the refresh cycle's /MREQ is a refresh)
+};
+
+typedef enum {
+  Z80_CYCLE_OPCODE_FETCH = Z80_LINE_M1 | Z80_LINE_MREQ | Z80_LINE_RD,
+  Z80_CYCLE_MEMORY_READ = Z80_LINE_MREQ | Z80_LINE_RD,
+  Z80_CYCLE_MEMORY_WRITE = Z80_LINE_MREQ | Z80_LINE_WR,
+  Z80_CYCLE_IO_READ = Z80_LINE_IORQ | Z80_LINE_RD,
+  Z80_CYCLE_IO_WRITE = Z80_LINE_IORQ | Z80_LINE_WR,
+  Z80_CYCLE_INTERRUPT_ACKNOWLEDGE = Z80_LINE_M1 | Z80_LINE_IORQ,
+  Z80_CYCLE_REFRESH = Z80_LINE_MREQ | Z80_LINE_RFSH
+} z80_bus_cycle_kind_t;
+
+// One bus cycle as the callbacks see it. lines_low says which lines the
+// cycle drives low, address is the address on the bus, data_out the byte
+// driven for a write (0 for a read), read_purpose why a read is made (a
+// z80_read_kind_t value; writes carry Z80_READ_DATA). first_tstate is the
+// counter at the cycle's first T, wait_sample_tstate its clear WAIT
+// sample slot (advanced past any asserted WAIT bits, and by a device
+// hold from inside the callback), step_first_sample_tstate the running
+// step's first M1 sample slot: every stamp a host derives for this cycle
+// is measured from the record, never from the core as it stands later.
+typedef struct {
+  uint8_t lines_low;
+  uint8_t read_purpose;
+  uint16_t address;
+  uint8_t data_out;
+  unsigned long first_tstate;
+  unsigned long wait_sample_tstate;
+  unsigned long step_first_sample_tstate;
+} z80_bus_cycle_t;
+
+typedef uint8_t (*z80_bus_cycle_fn)(void* userdata, const z80_bus_cycle_t* cycle);
+
 // How the core charges the cycle count for an instruction. FROM_TABLE (the
 // default, set by z80_init) adds the timing table's per-opcode and
 // conditional costs as the instruction runs. FROM_WAIT_SLOTS charges once
@@ -100,12 +143,16 @@ typedef enum {
 struct z80 {
   uint8_t (*read_byte)(void*, uint16_t, z80_read_kind_t);
   void (*write_byte)(void*, uint16_t, uint8_t);
-  uint8_t (*port_in)(z80*, uint16_t);
-  void (*port_out)(z80*, uint16_t, uint8_t);
+  // The one I/O callback, for every IN and OUT: the cycle record says
+  // which (the WR line bit separates them) and carries the port address
+  // and, for a write, the byte driven. An IO read's return value is the
+  // byte read. Must be set before the first I/O access runs.
+  z80_bus_cycle_fn io_request;
   // The interrupt-acknowledge cycle's bus callback, for a maskable
   // interrupt (not NMI): called once the cycle has opened, so
-  // bus_cycle_start is its first T and wait_sample_t its clear WAIT
-  // sample slot, and before the core uses int_data, so a host can supply
+  // the cycle record's first T-state is the acknowledge's first T and
+  // its sample slot the clear WAIT sample, and before the core uses
+  // int_data, so a host can supply
   // the acknowledged byte here. NULL (the default) skips the call. In
   // mode 2 the core keeps the byte present when the hook returns; a
   // device raising after that does not change the acknowledged interrupt.
@@ -125,8 +172,8 @@ struct z80 {
   // The refresh cycle that ends every M1 cycle: called once the M1 cycle's
   // read part is done, with the address the CPU drives in T3 and T4 (I on the
   // high byte, the refresh counter as it stood before this cycle's increment
-  // on the low byte). bus_cycle_start and wait_sample_t still name the M1
-  // cycle: its T3 is the WAIT sample slot plus one. NULL (the default) skips
+  // on the low byte). The cycle record still names the M1 cycle: its T3
+  // is the WAIT sample slot plus one. NULL (the default) skips
   // the call.
   void (*refresh_cycle)(void* userdata, uint16_t refresh_address);
   // The HALT output pin: called when the pin changes level, never otherwise.
@@ -164,9 +211,10 @@ struct z80 {
                            // A derived cyc charge spans M1 sample slot to
                            // M1 sample slot within one step only; absolute
                            // T is never converted.
-  unsigned long bus_cycle_start; // absolute T of the bus cycle now running;
-                                  // valid inside each bus callback (read,
-                                  // write, port, im0 follow-on).
+  z80_bus_cycle_t cycle; // the bus cycle now running: its lines, address,
+                         // data byte, first T, clear WAIT sample slot and
+                         // the step's first M1 sample slot. Written when
+                         // the cycle opens, read inside its callback.
   uint8_t periodic_wait_mask; // WAIT pin waveform: a 4-bit periodic mask
                               // over the T counter, a set bit asserting WAIT
                               // at that T. The core stretches each bus cycle
@@ -174,24 +222,11 @@ struct z80 {
                               // mask 0 (the default) stretches nothing, and a
                               // mask with no clear slot is ignored. The
                               // board owns the pattern.
-  unsigned long wait_sample_t; // clear sample slot of the running bus
-                               // cycle: the sample T advanced past any
-                               // asserted bits. A dynamic hold re-applies
-                               // the mask from this slot plus the held T.
   unsigned long int_sample_point; // last T of the stepped instruction:
                                   // the T at which the core samples INT,
                                   // recorded by z80_step before any
                                   // acknowledge. A host ticks the board up
                                   // to this T before checking interrupts.
-  unsigned long step_m1_sample_tstate; // WAIT sample slot of the step's
-                                       // first M1 fetch: the first slot at
-                                       // or after the entry T counter the
-                                       // mask leaves free (entry T plus one
-                                       // when the mask stretches nothing).
-                                       // Set once by z80_step on both
-                                       // cycle-count sources and left alone
-                                       // after, so a trailing acknowledge
-                                       // still sees the instruction's own.
 
   uint16_t pc, sp, ix, iy; // special purpose registers
   uint16_t mem_ptr; // "wz" register
@@ -236,19 +271,19 @@ struct z80 {
 
 // One /IORQ or /WR strobe window of the running bus cycle, in half-T
 // counts (two per T-state): the strobe falls at begin and rises at end.
-// Read inside a bus callback; the edges follow bus_cycle_start and
-// wait_sample_t of the cycle then running.
+// Read inside a bus callback from the running cycle's record; the edges
+// follow its first T and WAIT sample slot.
 typedef struct {
   unsigned long begin_half_tstates;
   unsigned long end_half_tstates;
 } z80_strobe_window_t;
 
-// The running cycle's /IORQ window: twice the cycle start T plus two to
-// twice the WAIT sample slot plus three.
-z80_strobe_window_t z80_iorq_window(const z80* const z);
-// The running cycle's /WR window: twice the cycle start T plus three to
-// twice the WAIT sample slot plus three.
-z80_strobe_window_t z80_write_window(const z80* const z);
+// The cycle record's /IORQ window: twice its first T plus two to twice
+// its WAIT sample slot plus three.
+z80_strobe_window_t z80_iorq_window(const z80_bus_cycle_t* const cycle);
+// The cycle record's /WR window: twice its first T plus three to twice
+// its WAIT sample slot plus three.
+z80_strobe_window_t z80_write_window(const z80_bus_cycle_t* const cycle);
 
 void z80_init(z80* const z);
 void z80_step(z80* const z);

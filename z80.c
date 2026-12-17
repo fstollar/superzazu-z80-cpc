@@ -34,7 +34,21 @@ static const uint8_t wait_stretch[16][4] = {
 static inline void apply_sampled_waits(z80* const z, unsigned long sample_t) {
   const unsigned n = wait_stretch[z->periodic_wait_mask & 0xFu][sample_t & 3u];
   z->t_counter += n;
-  z->wait_sample_t = sample_t + n;
+  z->cycle.wait_sample_tstate = sample_t + n;
+}
+
+// Opens one bus cycle in the record: the lines it drives, the address on
+// the bus, the byte driven for a write (0 for a read) and why a read is
+// made (a z80_read_kind_t value; writes carry Z80_READ_DATA, the data
+// class). The first T is the counter as it stands; the caller then
+// samples WAIT and advances the counter over the cycle, as before.
+static inline void begin_cycle(z80* const z, uint8_t lines_low, uint16_t address,
+    uint8_t data_out, uint8_t read_purpose) {
+  z->cycle.lines_low = lines_low;
+  z->cycle.address = address;
+  z->cycle.data_out = data_out;
+  z->cycle.read_purpose = read_purpose;
+  z->cycle.first_tstate = z->t_counter;
 }
 
 // The WAIT mask's single free phase (0-3), or 4 when the mask leaves zero
@@ -85,7 +99,7 @@ static inline bool cyc_table_now(const z80* const z) {
 // settles 3rd-T versus last-Tw sampling. The refresh hook takes the counter
 // as it stood before the acknowledge's own increment, captured by the caller.
 static inline void inta(z80* const z, uint8_t r_before) {
-  z->bus_cycle_start = z->t_counter;
+  begin_cycle(z, Z80_CYCLE_INTERRUPT_ACKNOWLEDGE, z->pc, 0, Z80_READ_DATA);
   apply_sampled_waits(z, z->t_counter + 3);
   z->t_counter += 6;
   if (z->refresh_cycle != NULL)
@@ -95,7 +109,7 @@ static inline void inta(z80* const z, uint8_t r_before) {
 static inline uint8_t rb(z80* const z, uint16_t addr) {
   // data -- every HL/BC/DE/IX+d/nn operand, stack pop,
   // ex (sp),hl and block-op byte. A data read holds the bus for 3 T.
-  z->bus_cycle_start = z->t_counter;
+  begin_cycle(z, Z80_CYCLE_MEMORY_READ, addr, 0, Z80_READ_DATA);
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 3;
   return z->read_byte(z->userdata, addr, Z80_READ_DATA);
@@ -104,7 +118,7 @@ static inline uint8_t rb(z80* const z, uint16_t addr) {
 // vector-table read during IM2 acknowledge: the same 3 T bus cycle as
 // rb() above, tagged so the host can tell it apart.
 static inline uint8_t rb_im2(z80* const z, uint16_t addr) {
-  z->bus_cycle_start = z->t_counter;
+  begin_cycle(z, Z80_CYCLE_MEMORY_READ, addr, 0, Z80_READ_IM2_VECTOR);
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 3;
   return z->read_byte(z->userdata, addr, Z80_READ_IM2_VECTOR);
@@ -112,7 +126,7 @@ static inline uint8_t rb_im2(z80* const z, uint16_t addr) {
 
 static inline void wb(z80* const z, uint16_t addr, uint8_t val) {
   // A data write holds the bus for 3 T, like a data read.
-  z->bus_cycle_start = z->t_counter;
+  begin_cycle(z, Z80_CYCLE_MEMORY_WRITE, addr, val, Z80_READ_DATA);
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 3;
   z->write_byte(z->userdata, addr, val);
@@ -158,13 +172,13 @@ static inline uint8_t nextb(z80* const z) {
   // An operand read holds the bus for 3 T.
   if (z->im0_active) {
     // IM 0: operand bytes are normal memory reads at the frozen PC.
-    z->bus_cycle_start = z->t_counter;
+    begin_cycle(z, Z80_CYCLE_MEMORY_READ, z->pc, 0, Z80_READ_OPERAND);
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 3;
     return z->im0_bus ? z->im0_bus(z, z->pc, Z80_IM0_READ)
                       : z->read_byte(z->userdata, z->pc, Z80_READ_OPERAND);
   }
-  z->bus_cycle_start = z->t_counter;
+  begin_cycle(z, Z80_CYCLE_MEMORY_READ, z->pc, 0, Z80_READ_OPERAND);
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 3;
   return z->read_byte(z->userdata, z->pc++, Z80_READ_OPERAND);
@@ -176,13 +190,13 @@ static inline uint16_t nextw(z80* const z) {
   // (matching rw()'s bus order), sequenced explicitly.
   if (z->im0_active) {
     // IM 0: both bytes are read at the frozen PC, low byte first.
-    z->bus_cycle_start = z->t_counter;
+    begin_cycle(z, Z80_CYCLE_MEMORY_READ, z->pc, 0, Z80_READ_OPERAND);
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 3;
     const uint8_t lo = z->im0_bus
         ? z->im0_bus(z, z->pc, Z80_IM0_READ)
         : z->read_byte(z->userdata, z->pc, Z80_READ_OPERAND);
-    z->bus_cycle_start = z->t_counter;
+    begin_cycle(z, Z80_CYCLE_MEMORY_READ, z->pc, 0, Z80_READ_OPERAND);
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 3;
     const uint8_t hi = z->im0_bus
@@ -209,7 +223,7 @@ static inline uint8_t fetchb(z80* const z) {
     if (cyc_table_now(z)) z->cyc += z->timing->int_ack_im0;
     return z->im0_bus ? z->im0_bus(z, z->pc, Z80_IM0_INTA) : 0xFF;
   }
-  z->bus_cycle_start = z->t_counter;
+  begin_cycle(z, Z80_CYCLE_OPCODE_FETCH, z->pc, 0, Z80_READ_M1);
   apply_sampled_waits(z, z->t_counter + 1);
   z->t_counter += 4;
   const uint8_t fetched = z->read_byte(z->userdata, z->pc++, Z80_READ_M1);
@@ -219,21 +233,21 @@ static inline uint8_t fetchb(z80* const z) {
 }
 
 // A port access holds the bus for 4 T (3 bus T plus the automatic wait T).
-// The accessed 16-bit port reaches the host through the port_in/port_out
-// callback below; its high byte is A for IN A,(n) and OUT (n),A, B or C
-// for every other shape.
+// The accessed 16-bit port reaches the host through the io_request
+// callback below, in the cycle record; its high byte is A for IN A,(n)
+// and OUT (n),A, B or C for every other shape.
 static inline uint8_t port_rd(z80* const z, uint16_t port) {
-  z->bus_cycle_start = z->t_counter;
+  begin_cycle(z, Z80_CYCLE_IO_READ, port, 0, Z80_READ_DATA);
   apply_sampled_waits(z, z->t_counter + 2);
   z->t_counter += 4;
-  return z->port_in(z, port);
+  return z->io_request(z->userdata, &z->cycle);
 }
 
 static inline void port_wr(z80* const z, uint16_t port, uint8_t val) {
-  z->bus_cycle_start = z->t_counter;
+  begin_cycle(z, Z80_CYCLE_IO_WRITE, port, val, Z80_READ_DATA);
   apply_sampled_waits(z, z->t_counter + 2);
   z->t_counter += 4;
-  z->port_out(z, port, val);
+  z->io_request(z->userdata, &z->cycle);
 }
 
 // Advances the T counter over internal (non-bus) T-states, which run with
@@ -1001,7 +1015,7 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
 
     // The acknowledge M1 answers with no host memory callback of its own; call()
     // carries one of its internal T, the rest runs here up front.
-    z->bus_cycle_start = z->t_counter;
+    begin_cycle(z, Z80_CYCLE_OPCODE_FETCH, z->pc, 0, Z80_READ_M1);
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 4;
     if (z->refresh_cycle != NULL)
@@ -1172,13 +1186,12 @@ static inline void process_interrupts(z80* const z) {
 }
 
 // MARK: interface
-// initialises a z80 struct. Note that read_byte, write_byte, port_in, port_out
+// initialises a z80 struct. Note that read_byte, write_byte, io_request
 // and userdata must be manually set by the user afterwards.
 void z80_init(z80* const z) {
   z->read_byte = NULL;
   z->write_byte = NULL;
-  z->port_in = NULL;
-  z->port_out = NULL;
+  z->io_request = NULL;
   z->int_ack = NULL;
   z->int_check_by_host = false;
   z->im0_bus = NULL;
@@ -1189,11 +1202,15 @@ void z80_init(z80* const z) {
 
   z->cyc = 0;
   z->t_counter = 0;
-  z->bus_cycle_start = 0;
+  z->cycle.lines_low = 0;
+  z->cycle.read_purpose = 0;
+  z->cycle.address = 0;
+  z->cycle.data_out = 0;
+  z->cycle.first_tstate = 0;
+  z->cycle.wait_sample_tstate = 0;
+  z->cycle.step_first_sample_tstate = 0;
   z->periodic_wait_mask = 0;
-  z->wait_sample_t = 0;
   z->int_sample_point = 0;
-  z->step_m1_sample_tstate = 0;
   z->timing = &z80_timing_generic;
   z->vendor = Z80_VENDOR_ZILOG;
   z->cyc_source = Z80_CYC_FROM_TABLE;
@@ -1252,19 +1269,19 @@ void z80_init(z80* const z) {
 }
 
 // The running cycle's strobe windows, in half-T counts from the cycle's
-// own start T and WAIT sample slot (see z80.h). No per-cycle state is
-// kept: the host reads these inside a bus callback, where bus_cycle_start
-// and wait_sample_t name the running cycle.
-z80_strobe_window_t z80_iorq_window(const z80* const z) {
+// own first T and WAIT sample slot (see z80.h). The host reads these
+// inside a bus callback from the cycle record, so the values are the
+// running cycle's own even once the core has moved on.
+z80_strobe_window_t z80_iorq_window(const z80_bus_cycle_t* const cycle) {
   const z80_strobe_window_t w = {
-    2 * z->bus_cycle_start + 2, 2 * z->wait_sample_t + 3
+    2 * cycle->first_tstate + 2, 2 * cycle->wait_sample_tstate + 3
   };
   return w;
 }
 
-z80_strobe_window_t z80_write_window(const z80* const z) {
+z80_strobe_window_t z80_write_window(const z80_bus_cycle_t* const cycle) {
   const z80_strobe_window_t w = {
-    2 * z->bus_cycle_start + 3, 2 * z->wait_sample_t + 3
+    2 * cycle->first_tstate + 3, 2 * cycle->wait_sample_tstate + 3
   };
   return w;
 }
@@ -1307,13 +1324,13 @@ __attribute__((always_inline)) inline void z80_step(z80* const z) {
   // from this same slot, so both agree even if a callback changes the
   // mask or the source mid-step; acknowledges never rewrite it, so it
   // still names the instruction's own slot after a trailing acknowledge.
-  z->step_m1_sample_tstate = first_free_slot(z->t_counter + 1, z->periodic_wait_mask);
-  const unsigned long start_slot = derived_now ? z->step_m1_sample_tstate : 0;
+  z->cycle.step_first_sample_tstate = first_free_slot(z->t_counter + 1, z->periodic_wait_mask);
+  const unsigned long start_slot = derived_now ? z->cycle.step_first_sample_tstate : 0;
   if (z->halted) {
     // A halted CPU runs one M1 cycle per step: the byte after HALT is read
     // and discarded, PC unchanged, then a NOP runs for the table charge
     // and the R increment.
-    z->bus_cycle_start = z->t_counter;
+    begin_cycle(z, Z80_CYCLE_OPCODE_FETCH, z->pc, 0, Z80_READ_HALT_M1);
     apply_sampled_waits(z, z->t_counter + 1);
     z->t_counter += 4;
     (void)z->read_byte(z->userdata, z->pc, Z80_READ_HALT_M1);
@@ -1423,7 +1440,7 @@ void z80_add_wait_states(z80* const z, unsigned n) {
   // cycle does. The n == 0 guard stays: before any bus cycle ran, the
   // recorded slot is the reset value, not a real clear slot, so even a
   // zero hold would stretch on a mask with bit 0 set.
-  apply_sampled_waits(z, z->wait_sample_t + n);
+  apply_sampled_waits(z, z->cycle.wait_sample_tstate + n);
   // A wait state the CPU has run is part of the running bus cycle, so
   // the cycle count follows the stretch just applied, rounded up to a
   // whole table unit. On the WAIT-slot source the step's own span
@@ -1679,7 +1696,7 @@ void exec_opcode(z80* const z, uint8_t opcode) {
     // The HALT output pin falls on the T4 clock fall of the HALT's own
     // fetch (T2 is the WAIT sample slot, so T4 is two later).
     if (z->halt_line != NULL)
-      z->halt_line(z->userdata, true, 2 * (z->wait_sample_t + 2) + 1);
+      z->halt_line(z->userdata, true, 2 * (z->cycle.wait_sample_tstate + 2) + 1);
     break; // halt
 
   case 0x3C: z->a = inc(z, z->a); break; // inc a

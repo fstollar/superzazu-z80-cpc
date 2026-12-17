@@ -25,7 +25,7 @@ published numbers via a CPCEC cross-check), is now independently
 confirmed (see
 `docs/z80-cpc-timing.md`'s resolution notes).
 
-This fork also changed `port_in`/`port_out` to receive the real 16-bit port address (computed correctly for both the `IN r,(C)`/`OUT (C),r` and `IN A,(n)`/`OUT (n),A` forms) instead of upstream's low-byte-only signature, since CPC I/O device decoding needs the high byte too.
+This fork routes every IN and OUT through one `io_request` callback that receives the bus cycle record: the low line bits say which (the WR bit separates read from write), the record carries the real 16-bit port address (computed correctly for both the `IN r,(C)`/`OUT (C),r` and `IN A,(n)`/`OUT (n),A` forms) and, for a write, the byte driven; an IO read's return value is the byte read. CPC I/O device decoding needs the high byte too, which the record's address carries.
 
 The fork also adds an `im0_bus(z80*, pc, z80_im0_cycle_t)` callback that supplies the bytes an IM 0 instruction reads after its first: `Z80_IM0_INTA` for each further opcode byte (after a CB/ED/DD/FD prefix) and `Z80_IM0_READ` for operand bytes. PC is frozen at its pre-interrupt value for the whole IM 0 instruction. With `im0_bus` left `NULL`, an INTA cycle reads 0xFF and a READ is a plain memory read at the frozen PC.
 

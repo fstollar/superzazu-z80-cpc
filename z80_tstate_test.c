@@ -20,7 +20,7 @@
  * are added, so the run is fully deterministic.
  *
  * Needs the timed-bus-cycles interface: the t_counter field in struct z80
- * (separate from the microsecond cyc) and the per-callback bus_cycle_start
+ * (separate from the microsecond cyc) and the per-callback cycle first T
  * field.
  * Compile with -DVALIDATE_DRIVER_AGAINST_CYC to check this driver against
  * the current cycle charging instead: expectations then go through cyc
@@ -45,7 +45,7 @@
 #define CHECK_BUS_TIMES 0
 #else
 #define READ_T_COUNTER(z) ((z)->t_counter)
-#define CALLBACK_BUS_CYCLE_START(z) ((z)->bus_cycle_start)
+#define CALLBACK_BUS_CYCLE_START(z) ((z)->cycle.first_tstate)
 #define CHECK_BUS_TIMES 1
 #endif
 
@@ -77,22 +77,12 @@ static void write_byte(void *user_data, uint16_t addr, uint8_t value) {
   ram[addr] = value;
 }
 
-static uint8_t port_in(z80 *cpu, uint16_t port) {
-  (void)port;
-  (void)cpu;
+static uint8_t io_request(void *user_data, const z80_bus_cycle_t *cycle) {
+  (void)user_data;
   if (event_count < MAX_EVENTS)
     event_start[event_count++] =
-        (unsigned)(CALLBACK_BUS_CYCLE_START(cpu) - step_t_base);
+        (unsigned)(cycle->first_tstate - step_t_base);
   return 0;
-}
-
-static void port_out(z80 *cpu, uint16_t port, uint8_t value) {
-  (void)port;
-  (void)value;
-  (void)cpu;
-  if (event_count < MAX_EVENTS)
-    event_start[event_count++] =
-        (unsigned)(CALLBACK_BUS_CYCLE_START(cpu) - step_t_base);
 }
 
 static int failures;
@@ -102,8 +92,7 @@ static void set_base(z80 *z) {
   z80_init(z);
   z->read_byte = read_byte;
   z->write_byte = write_byte;
-  z->port_in = port_in;
-  z->port_out = port_out;
+  z->io_request = io_request;
   z->userdata = 0;
   z->pc = 0x1000;
   z->sp = 0xF000;
