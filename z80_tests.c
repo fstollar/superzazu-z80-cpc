@@ -4090,8 +4090,10 @@ static void setup_equiv(z80* const z, int mode, uint8_t data, uint8_t mask,
   z80_set_timing(z, &z80_timing_cpc);
   if (nmi)
     z80_gen_nmi(z);
-  else
-    stage_ack_byte(data); z80_gen_int(z);
+  else {
+    stage_ack_byte(data);
+    z80_gen_int(z);
+  }
   equiv_calls = 0;
 }
 
@@ -4556,8 +4558,10 @@ static int check_ack_span(const char* name, int mode, int nmi, uint8_t op,
   memory[0x1021] = 0x12;
   if (nmi)
     z80_gen_nmi(&z);
-  else
-    stage_ack_byte(data); z80_gen_int(&z);
+  else {
+    stage_ack_byte(data);
+    z80_gen_int(&z);
+  }
   // An injected prefix byte is its own step, so a prefixed injected
   // instruction needs follow-on steps: run to the end of the instruction,
   // as the chainim0 test does. Anything else finishes in one step.
