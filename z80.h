@@ -23,7 +23,7 @@ enum {
   Z80_STROBE_WAIT_M1 = 3, // /WAIT sample: clock fall in T2 (M1, memory)
   Z80_STROBE_WAIT_PORT = 5, // /WAIT sample: clock fall in T3 (port, auto Tw)
   Z80_STROBE_DATA_M1 = 4, // read-data latch: clock rise ending T2 (M1, memory)
-  Z80_STROBE_DATA_PORT = 6 // read-data latch: clock rise ending T3 (port)
+  Z80_STROBE_DATA_PORT = 7 // read-data latch: clock fall ending T3 (port)
 };
 
 typedef struct z80 z80;
