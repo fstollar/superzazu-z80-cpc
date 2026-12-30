@@ -310,13 +310,13 @@ void z80_add_wait_states(z80* const z, unsigned n);
 // int_check_by_host is set, once its INT and NMI inputs reflect the level at
 // int_sample_point. An accepted maskable response moves that point to the
 // response's last T: bring NMI up to the new point and call again, and only
-// the NMI can be taken there. Otherwise z80_step() already checks at its
-// end, so other
-// callers need this only if they generate an interrupt
-// (z80_gen_int()/z80_gen_nmi()) *between* z80_step() calls and want it
-// serviced right away instead of waiting for the next step's check. Right
-// after EI nothing is accepted, the same as in z80_step()'s own check: the
-// request stays pending until the instruction after EI has run.
+// the NMI can be taken there. With int_check_by_host clear, z80_step()
+// already checks at its end, so other callers need this only if they
+// generate an interrupt (z80_gen_int()/z80_gen_nmi()) *between*
+// z80_step() calls and want it serviced right away instead of waiting for
+// the next step's check. Right after EI a maskable request is not accepted,
+// the same as in z80_step()'s own check: it stays pending until the
+// instruction after EI has run. An NMI is accepted there.
 void z80_check_interrupt(z80* const z);
 
 #endif // Z80_Z80_H_

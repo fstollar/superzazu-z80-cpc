@@ -684,10 +684,10 @@ static int run_ioflags_test(void) {
 }
 
 // MARK: interrupt after EI
-// No interrupt is accepted at the boundary right after EI, only after the
-// instruction that follows it (z80-documented section 5.5). A host that
-// raises an interrupt between z80_step() calls and services it at once with
-// z80_check_interrupt() must get the same answer at that boundary as
+// No maskable interrupt is accepted at the boundary right after EI, only
+// after the instruction that follows it (z80-documented section 5.5). A host
+// that raises an interrupt between z80_step() calls and services it at once
+// with z80_check_interrupt() must get the same answer at that boundary as
 // z80_step()'s own trailing check did.
 static void init_ei_cpu(z80* const z) {
   z80_init(z);
@@ -3923,8 +3923,8 @@ static int check_hostcheck_set(void) {
   return 0;
 }
 
-// Flag set with EI first: nothing is accepted at EI's boundary or by the
-// host's check there; the next step takes it.
+// Flag set with EI first: no maskable request is accepted at EI's boundary or
+// by the host's check there; the next step takes it.
 static int check_hostcheck_ei(void) {
   const char* name = "flag set after ei";
   z80 z;
@@ -5373,7 +5373,7 @@ static uint16_t nmiend_setup(z80* const z, enum nmiend_shape shape) {
     z->interrupt_mode = 2;
     z->i = 0x00;
     stage_ack_byte(0x38);
-    memory[0x0038] = 0x38; // vector low byte (ld b,b if ever executed)
+    memory[0x0038] = 0x38; // vector low byte (jr c if ever executed)
     return 0x0038;
   case NMIEND_MODE0_CALL:
     z->interrupt_mode = 0;
