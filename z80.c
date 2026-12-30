@@ -1054,10 +1054,10 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
   // is not accepted until after the instruction following EI is executed."
   // EI sets NMI_ONLY for the whole boundary after it, however often the
   // host checks it (z80_check_interrupt()); the next step's entry sets
-  // ALL again when its own instruction runs. Whether NMI is really
-  // accepted right after EI is unsourced -- that is a hardware question
-  // (Young's z80-documented only says no interrupts are accepted right
-  // after EI or DI).
+  // ALL again when its own instruction runs. An NMI pending across EI
+  // is accepted at this boundary: the flip-flop is tested at the end
+  // of EI as well (UM0080), so the holdoff covers the maskable input
+  // only.
   if (z->int_accept == Z80_ACCEPT_NMI_ONLY) {
     return;
   }

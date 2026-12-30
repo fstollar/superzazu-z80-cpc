@@ -5266,9 +5266,9 @@ static int run_haltline_test(void) {
 // vector reads at 13,16, M1 at 19; CALL nn operand reads at 6,9, pushes
 // at 13,16, M1 at 19.
 static z80* nmiend_cpu;
-static unsigned long nmiend_t0;
-static int nmiend_t0_set;
-static long nmiend_at;             // raise offset from nmiend_t0, -1: never
+static unsigned long nmiend_response_start_tstate;
+static int nmiend_response_start_set;
+static long nmiend_raise_offset;             // raise offset from nmiend_response_start_tstate, -1: never
 static int nmiend_raised;
 static int nmiend_write_count;     // writes seen by the wrapper
 static int nmiend_raise_on_write;  // write number to raise on, 0: never
@@ -5277,8 +5277,8 @@ static int nmiend_call_armed;        // the bus answers CALL operands at 0001
 static int nmiend_call_reads;
 
 static void nmiend_note_cycle(const z80_bus_cycle_t* cycle) {
-  if (nmiend_at >= 0 && nmiend_t0_set && !nmiend_raised &&
-      (long)cycle->first_tstate == (long)nmiend_t0 + nmiend_at) {
+  if (nmiend_raise_offset >= 0 && nmiend_response_start_set && !nmiend_raised &&
+      (long)cycle->first_tstate == (long)nmiend_response_start_tstate + nmiend_raise_offset) {
     z80_gen_nmi(nmiend_cpu);
     nmiend_raised = 1;
   }
@@ -5317,9 +5317,9 @@ static uint8_t nmiend_wb(void* userdata, const z80_bus_cycle_t* cycle) {
 
 static uint8_t nmiend_io(void* userdata, const z80_bus_cycle_t* cycle) {
   if (cycle->lines_low == Z80_CYCLE_INTERRUPT_ACKNOWLEDGE) {
-    if (!nmiend_t0_set) {
-      nmiend_t0 = cycle->first_tstate;
-      nmiend_t0_set = 1;
+    if (!nmiend_response_start_set) {
+      nmiend_response_start_tstate = cycle->first_tstate;
+      nmiend_response_start_set = 1;
     }
     nmiend_note_cycle(cycle);
     return answer_ack_cycle();
@@ -5333,9 +5333,9 @@ static void init_nmiend_cpu(z80* const z) {
   z->memory_write = nmiend_wb;
   z->io_request = nmiend_io;
   nmiend_cpu = z;
-  nmiend_t0 = 0;
-  nmiend_t0_set = 0;
-  nmiend_at = -1;
+  nmiend_response_start_tstate = 0;
+  nmiend_response_start_set = 0;
+  nmiend_raise_offset = -1;
   nmiend_raised = 0;
   nmiend_write_count = 0;
   nmiend_raise_on_write = 0;
@@ -5344,42 +5344,51 @@ static void init_nmiend_cpu(z80* const z) {
   nmiend_call_reads = 0;
 }
 
-// The four response shapes of the table. kind 0: mode 1. kind 1: mode 0
-// with RST 38h on the bus. kind 2: mode 2, the table giving 0038h.
-// kind 3: mode 0 CALL 1234h off the bus (operands at the frozen PC 0001).
-// Returns the handler address the response reaches.
-static uint16_t nmiend_setup(z80* const z, int kind) {
+enum nmiend_shape {
+  NMIEND_MODE1,
+  NMIEND_MODE0_RST38,
+  NMIEND_MODE2,
+  NMIEND_MODE0_CALL
+};
+
+// The four response shapes of the table. NMIEND_MODE1: mode 1.
+// NMIEND_MODE0_RST38: mode 0 with RST 38h on the bus. NMIEND_MODE2:
+// mode 2, the table giving 0038h. NMIEND_MODE0_CALL: mode 0 CALL 1234h
+// off the bus (operands at the frozen PC 0001). Returns the handler
+// address the response reaches.
+static uint16_t nmiend_setup(z80* const z, enum nmiend_shape shape) {
   z->a = 0x55; // a marker: an executed discarded fetch would change it
-  switch (kind) {
-  case 0:
+  switch (shape) {
+  case NMIEND_MODE1:
     z->interrupt_mode = 1;
     stage_ack_byte(0xFF);
     memory[0x0038] = 0x3C; // inc a at the handler: must not run
     return 0x0038;
-  case 1:
+  case NMIEND_MODE0_RST38:
     z->interrupt_mode = 0;
     stage_ack_byte(0xFF);
     memory[0x0038] = 0x3C;
     return 0x0038;
-  case 2:
+  case NMIEND_MODE2:
     z->interrupt_mode = 2;
     z->i = 0x00;
     stage_ack_byte(0x38);
     memory[0x0038] = 0x38; // vector low byte (ld b,b if ever executed)
     return 0x0038;
-  default:
+  case NMIEND_MODE0_CALL:
     z->interrupt_mode = 0;
     stage_ack_byte(0xCD);
     nmiend_call_armed = 1; // nmiend_rb answers 34h then 12h at 0001
     memory[0x1234] = 0x3C;
     return 0x1234;
   }
+  return 0; // no other shape
 }
 
 // Last T of the response, as an offset from its first T: 13 T responses
 // (mode 1, RST) end at 12; 19 T ones (mode 2, CALL) at 18.
-static long nmiend_last_t(int kind) {
-  return (kind == 2 || kind == 3) ? 18 : 12;
+static long nmiend_last_t(enum nmiend_shape shape) {
+  return (shape == NMIEND_MODE2 || shape == NMIEND_MODE0_CALL) ? 18 : 12;
 }
 
 static int nmiend_expect_taken(const char* name, const z80* const z,
@@ -5397,11 +5406,11 @@ static int nmiend_expect_taken(const char* name, const z80* const z,
 
 // In-step check: the edge raised at offset `at` is taken by the core's
 // own second test at the response's end.
-static int check_nmi_at_response_end(const char* name, int kind, long at) {
+static int check_nmi_at_response_end(const char* name, enum nmiend_shape shape, long at) {
   z80 z;
   init_nmiend_cpu(&z);
-  const uint16_t handler = nmiend_setup(&z, kind);
-  nmiend_at = at;
+  const uint16_t handler = nmiend_setup(&z, shape);
+  nmiend_raise_offset = at;
   z80_gen_int(&z);
   z80_step(&z);
   int r = 0;
@@ -5417,21 +5426,21 @@ static int check_nmi_at_response_end(const char* name, int kind, long at) {
 // leaves the sample point at its last T; the second check takes the NMI
 // that remains. The response adds two R increments (the INTA and the
 // discarded fetch), the interrupted instruction's own fetch excluded.
-static int check_nmi_host_second(const char* name, int kind, long at) {
+static int check_nmi_host_second(const char* name, enum nmiend_shape shape, long at) {
   z80 z;
   init_nmiend_cpu(&z);
-  const uint16_t handler = nmiend_setup(&z, kind);
+  const uint16_t handler = nmiend_setup(&z, shape);
   z.int_check_by_host = 1;
-  nmiend_at = at;
+  nmiend_raise_offset = at;
   z80_gen_int(&z);
   z80_step(&z); // the NOP only; the host checks
   const unsigned long r_after_step = z.r;
   z80_check_interrupt(&z);
   int r = 0;
-  if (!nmiend_t0_set ||
-      (long)z.int_sample_point != (long)nmiend_t0 + nmiend_last_t(kind)) {
+  if (!nmiend_response_start_set ||
+      (long)z.int_sample_point != (long)nmiend_response_start_tstate + nmiend_last_t(shape)) {
     printf("*** ERROR %s: sample point %lu after the response (expected %lu)\n",
-        name, z.int_sample_point, nmiend_t0 + (unsigned long)nmiend_last_t(kind));
+        name, z.int_sample_point, nmiend_response_start_tstate + (unsigned long)nmiend_last_t(shape));
     r = 1;
   }
   z80_check_interrupt(&z);
@@ -5442,17 +5451,17 @@ static int check_nmi_host_second(const char* name, int kind, long at) {
   r += nmiend_expect_taken(name, &z, handler);
   if (z.r != r_after_step + 2) {
     printf("*** ERROR %s: r %02X after both checks (expected %02X)\n", name,
-        z.r, r_after_step + 2);
+        (unsigned)(z.r & 0xff), (unsigned)((r_after_step + 2) & 0xff));
     r = 1;
   }
   return r;
 }
 
 // Control: no edge inside the response, the plain maskable acknowledge.
-static int check_nmi_none_in_response(const char* name, int kind) {
+static int check_nmi_none_in_response(const char* name, enum nmiend_shape shape) {
   z80 z;
   init_nmiend_cpu(&z);
-  const uint16_t handler = nmiend_setup(&z, kind);
+  const uint16_t handler = nmiend_setup(&z, shape);
   z80_gen_int(&z);
   z80_step(&z);
   if (z.pc != handler || pushed_return(&z) != 0x0001 || z.sp != 0xEFFE ||
@@ -5467,16 +5476,17 @@ static int check_nmi_none_in_response(const char* name, int kind) {
 }
 
 // Boundary, CALL shape, host-driven: an edge before the sample rise is
-// taken by the second check at once (pushed is the CALL target); an
-// edge inside the last T is raised after that check, so one handler
-// instruction runs first and the pushed address is one past it.
+// taken by the second check at once (pushed is the CALL target): the
+// first half raises it at offset 16, the second push's first T (trace
+// T 17). An edge inside the last T is raised after that check, so one
+// handler instruction runs first and the pushed address is one past it.
 static int check_nmi_boundary_call(void) {
   const char* name = "nmi before the call sample";
-  int r = check_nmi_host_second(name, 3, 16);
+  int r = check_nmi_host_second(name, NMIEND_MODE0_CALL, 16);
   {
     z80 z;
     init_nmiend_cpu(&z);
-    nmiend_setup(&z, 3);
+    nmiend_setup(&z, NMIEND_MODE0_CALL);
     memory[0x1234] = 0x00; // the handler instruction is a NOP here
     z.int_check_by_host = 1;
     z80_gen_int(&z);
@@ -5489,8 +5499,9 @@ static int check_nmi_boundary_call(void) {
           z.pc, z.sp, z.nmi_pending);
       return 1;
     }
+    z80_gen_nmi(&z); // the fall is in before the handler's first
+                     // instruction runs
     z80_step(&z); // one handler NOP runs: pc 1235
-    z80_gen_nmi(&z);
     z80_check_interrupt(&z);
     if (z.pc != 0x0066 || pushed_return(&z) != 0x1235 || z.sp != 0xEFFC) {
       printf("*** ERROR %s: pc %04X pushed %04X sp %04X"
@@ -5511,7 +5522,7 @@ static int check_nmi_after_ei_handed(void) {
   init_nmiend_cpu(&z);
   z.interrupt_mode = 0;
   stage_ack_byte(0xFB); // ei on the bus
-  nmiend_at = 0;
+  nmiend_raise_offset = 0;
   z80_gen_int(&z);
   z80_step(&z);
   int r = 0;
@@ -5541,7 +5552,7 @@ static int check_nmi_not_at_prefix(void) {
   z.int_check_by_host = 1;
   stage_ack_byte(0xDD);
   ack_follow_byte = 0x00; // the follow-on opcode after the prefix: NOP
-  nmiend_at = 0;
+  nmiend_raise_offset = 0;
   z80_gen_int(&z);
   z80_step(&z); // the NOP at 0000
   const unsigned long sample_before = z.int_sample_point;
@@ -5584,7 +5595,7 @@ static int check_nmi_halt_ended(const char* name, int mode0_rst) {
   z.iff1 = 1;
   z.iff2 = 1;
   stage_ack_byte(0xFF);
-  nmiend_at = 0;
+  nmiend_raise_offset = 0;
   z80_gen_int(&z);
   z80_step(&z);
   int r = 0;
@@ -5621,7 +5632,7 @@ static int check_nmi_halt_handed(void) {
   z.iff1 = 1;
   z.iff2 = 1;
   stage_ack_byte(0x76); // halt on the bus
-  nmiend_at = 0;
+  nmiend_raise_offset = 0;
   z80_gen_int(&z);
   z80_step(&z);
   int r = 0;
@@ -5692,16 +5703,16 @@ static int check_nmi_at_handler_fetch(void) {
 // Combined lengths on the sampled-slots source, CPC timing, mask 0xD:
 // the interrupted instruction's span plus the combined response span
 // (9/8 us mode 1, 11/10 mode 2, 10/9 CALL after NOP / INC BC).
-static int check_ack_nmi_span(const char* name, int kind, uint8_t op,
+static int check_ack_nmi_span(const char* name, enum nmiend_shape shape, uint8_t op,
     unsigned long exp_cyc) {
   z80 z;
   init_nmiend_cpu(&z);
   z80_set_timing(&z, &z80_timing_cpc);
   z80_set_cyc_source(&z, Z80_CYC_FROM_WAIT_SLOTS);
   z.periodic_wait_mask = 0xD;
-  const uint16_t handler = nmiend_setup(&z, kind);
+  const uint16_t handler = nmiend_setup(&z, shape);
   memory[0x0000] = op;
-  nmiend_at = 0;
+  nmiend_raise_offset = 0;
   z80_gen_int(&z);
   z80_step(&z);
   if (z.cyc != exp_cyc || z.pc != 0x0066 || pushed_return(&z) != handler) {
@@ -5720,24 +5731,25 @@ static int run_nmiend_test(void) {
   static const long offsets_mode1[] = {0, 7, 10};
   static const long offsets_mode2[] = {0, 7, 10, 13, 16};
   static const long offsets_call[] = {0, 6, 9, 13, 16};
-  static const char* kind_names[] = {"mode1", "mode0 rst", "mode2",
+  static const char* shape_names[] = {"mode1", "mode0 rst", "mode2",
       "mode0 call"};
   int r = 0;
-  for (int kind = 0; kind < 4; kind++) {
-    const long* offsets = kind == 2 ? offsets_mode2
-        : kind == 3 ? offsets_call : offsets_mode1;
-    const int count = (kind == 2 || kind == 3) ? 5 : 3;
+  for (int i = 0; i < 4; i++) {
+    const enum nmiend_shape shape = (enum nmiend_shape)i;
+    const long* offsets = shape == NMIEND_MODE2 ? offsets_mode2
+        : shape == NMIEND_MODE0_CALL ? offsets_call : offsets_mode1;
+    const int count = (shape == NMIEND_MODE2 || shape == NMIEND_MODE0_CALL) ? 5 : 3;
     char name[64];
-    for (int i = 0; i < count; i++) {
-      snprintf(name, sizeof name, "%s raise at %ld", kind_names[kind],
-          offsets[i]);
-      r += check_nmi_at_response_end(name, kind, offsets[i]);
-      snprintf(name, sizeof name, "%s host raise at %ld", kind_names[kind],
-          offsets[i]);
-      r += check_nmi_host_second(name, kind, offsets[i]);
+    for (int j = 0; j < count; j++) {
+      snprintf(name, sizeof name, "%s raise at %ld", shape_names[i],
+          offsets[j]);
+      r += check_nmi_at_response_end(name, shape, offsets[j]);
+      snprintf(name, sizeof name, "%s host raise at %ld", shape_names[i],
+          offsets[j]);
+      r += check_nmi_host_second(name, shape, offsets[j]);
     }
-    snprintf(name, sizeof name, "%s no edge", kind_names[kind]);
-    r += check_nmi_none_in_response(name, kind);
+    snprintf(name, sizeof name, "%s no edge", shape_names[i]);
+    r += check_nmi_none_in_response(name, shape);
   }
   r += check_nmi_boundary_call();
   r += check_nmi_after_ei_handed();
@@ -5748,12 +5760,12 @@ static int run_nmiend_test(void) {
   r += check_nmi_edge_in_nmi_response("nmi edge in first push", 1);
   r += check_nmi_edge_in_nmi_response("nmi edge in second push", 2);
   r += check_nmi_at_handler_fetch();
-  r += check_ack_nmi_span("span mode1 nop", 0, 0x00, 10);
-  r += check_ack_nmi_span("span mode1 incbc", 0, 0x03, 10);
-  r += check_ack_nmi_span("span mode2 nop", 2, 0x00, 12);
-  r += check_ack_nmi_span("span mode2 incbc", 2, 0x03, 12);
-  r += check_ack_nmi_span("span call nop", 3, 0x00, 11);
-  r += check_ack_nmi_span("span call incbc", 3, 0x03, 11);
+  r += check_ack_nmi_span("span mode1 nop", NMIEND_MODE1, 0x00, 10);
+  r += check_ack_nmi_span("span mode1 incbc", NMIEND_MODE1, 0x03, 10);
+  r += check_ack_nmi_span("span mode2 nop", NMIEND_MODE2, 0x00, 12);
+  r += check_ack_nmi_span("span mode2 incbc", NMIEND_MODE2, 0x03, 12);
+  r += check_ack_nmi_span("span call nop", NMIEND_MODE0_CALL, 0x00, 11);
+  r += check_ack_nmi_span("span call incbc", NMIEND_MODE0_CALL, 0x03, 11);
   printf("*** nmi at response end test: %s\n", r == 0 ? "OK" : "FAILED");
   free(memory);
   return r != 0;

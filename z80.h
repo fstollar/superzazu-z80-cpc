@@ -208,8 +208,8 @@ struct z80 {
                               // board owns the pattern.
   unsigned long int_sample_point; // last T of the stepped instruction:
                                   // the T at which the core samples INT,
-                                  // recorded by z80_step before any
-                                  // acknowledge. A host ticks the board up
+                                  // recorded by z80_step at the end of
+                                  // the stepped instruction. A host ticks the board up
                                   // to this T before checking interrupts.
                                   // An accepted maskable acknowledge moves
                                   // it to that response's last T (the NMI
@@ -260,7 +260,11 @@ struct z80 {
   // When set, z80_step() skips its trailing interrupt check after recording
   // int_sample_point (its Q latch still runs first): the host brings its INT
   // and NMI inputs up to that T and then calls z80_check_interrupt() itself,
-  // which latches Q for an IM0 acknowledge run there the same way.
+  // which latches Q for an IM0 acknowledge run there the same way. An
+  // accepted maskable response moves the sample point to its own last T: the
+  // host then brings NMI up to that new point and calls z80_check_interrupt()
+  // a second time, and that call can take only an NMI (a maskable request
+  // waits for the next instruction's end).
   // Clear (the default): z80_step() checks at once, as before.
   bool int_check_by_host;
 };
@@ -304,7 +308,10 @@ void z80_add_wait_states(z80* const z, unsigned n);
 // Services any pending NMI/interrupt immediately, without executing another
 // instruction first. The host calls this after z80_step() when
 // int_check_by_host is set, once its INT and NMI inputs reflect the level at
-// int_sample_point; otherwise z80_step() already checks at its end, so other
+// int_sample_point. An accepted maskable response moves that point to the
+// response's last T: bring NMI up to the new point and call again, and only
+// the NMI can be taken there. Otherwise z80_step() already checks at its
+// end, so other
 // callers need this only if they generate an interrupt
 // (z80_gen_int()/z80_gen_nmi()) *between* z80_step() calls and want it
 // serviced right away instead of waiting for the next step's check. Right
