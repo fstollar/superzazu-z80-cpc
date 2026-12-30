@@ -5519,10 +5519,11 @@ static int check_nmi_after_ei_handed(void) {
     printf("*** ERROR %s: the edge was never raised\n", name);
     r = 1;
   }
-  if (z.pc != 0x0066 || pushed_return(&z) != 0x0001 || z.sp != 0xEFFC ||
+  // The handed-over EI pushes nothing; the NMI's push alone drops SP.
+  if (z.pc != 0x0066 || pushed_return(&z) != 0x0001 || z.sp != 0xEFFE ||
       z.iff1 || !z.iff2 || z.nmi_pending) {
     printf("*** ERROR %s: pc %04X pushed %04X sp %04X iff %d%d nmi %d"
-           " (expected 0066 0001 EFFC 0 1 0)\n", name, z.pc,
+           " (expected 0066 0001 EFFE 0 1 0)\n", name, z.pc,
         pushed_return(&z), z.sp, z.iff1, z.iff2, z.nmi_pending);
     r = 1;
   }
@@ -5555,10 +5556,12 @@ static int check_nmi_not_at_prefix(void) {
   }
   z80_step(&z); // the follow-on byte at the frozen PC runs (DD 00)
   z80_check_interrupt(&z);
-  if (z.pc != 0x0066 || pushed_return(&z) != 0x0001 || z.sp != 0xEFFC ||
+  // Neither the handed-over prefix nor the follow-on NOP pushes; the
+  // NMI's push alone drops SP.
+  if (z.pc != 0x0066 || pushed_return(&z) != 0x0001 || z.sp != 0xEFFE ||
       z.nmi_pending) {
     printf("*** ERROR %s: pc %04X pushed %04X sp %04X nmi %d"
-        " (expected 0066 0001 EFFC 0)\n", name, z.pc, pushed_return(&z),
+        " (expected 0066 0001 EFFE 0)\n", name, z.pc, pushed_return(&z),
         z.sp, z.nmi_pending);
     r = 1;
   }
@@ -5633,10 +5636,11 @@ static int check_nmi_halt_handed(void) {
         halt_line_calls > 1 ? halt_line_edges[1] : 0);
     r = 1;
   }
-  if (z.pc != 0x0066 || pushed_return(&z) != 0x0001 || z.sp != 0xEFFC ||
+  // The handed-over HALT pushes nothing; the NMI's push alone drops SP.
+  if (z.pc != 0x0066 || pushed_return(&z) != 0x0001 || z.sp != 0xEFFE ||
       z.halted) {
     printf("*** ERROR %s: pc %04X pushed %04X sp %04X halted %d"
-           " (expected 0066 0001 EFFC 0)\n", name, z.pc, pushed_return(&z),
+           " (expected 0066 0001 EFFE 0)\n", name, z.pc, pushed_return(&z),
         z.sp, z.halted);
     r = 1;
   }

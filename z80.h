@@ -211,6 +211,10 @@ struct z80 {
                                   // recorded by z80_step before any
                                   // acknowledge. A host ticks the board up
                                   // to this T before checking interrupts.
+                                  // An accepted maskable acknowledge moves
+                                  // it to that response's last T (the NMI
+                                  // flip-flop is tested there too); a mode
+                                  // 0 prefix byte handed over does not.
 
   uint16_t pc, sp, ix, iy; // special purpose registers
   uint16_t mem_ptr; // "wz" register

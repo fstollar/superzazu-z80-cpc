@@ -1015,7 +1015,6 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
   // interrupt flip-flops say -- so also right after EI.
   if (z->nmi_pending) {
     z->cyc_derived_step = ack_derived;
-    z->nmi_pending = 0;
     // The HALT output pin rises on the clock fall in the last T of the
     // last halt-state cycle, half a T after the rising edge that sampled
     // the interrupt. Reset never reports through the fork (z80_init clears
@@ -1042,6 +1041,12 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
     if (ack_derived)
       z->cyc += (align_free_slot(z->t_counter + 1, ack_free_phase) -
           ack_start_slot) / 4;
+    // The edge latch is held clear for the whole response, from this
+    // M1's first T to the last T of the second push: an edge that fell
+    // inside it is lost, so the latch clears here, at the response's
+    // end. An edge from the handler's first T on belongs to the next
+    // instruction's boundary and counts again.
+    z->nmi_pending = 0;
     return;
   }
 
@@ -1182,6 +1187,20 @@ static void __attribute__((noinline)) acknowledge_interrupts(z80* const z) {
       break;
     }
 
+    // The NMI flip-flop is tested on the rise of the last T of every
+    // instruction and of every interrupt response: an edge that fell
+    // during this response is taken now, off the handler address this
+    // response reached (that fetch is discarded). The sample point
+    // moves to this response's last T so a host ticking the board to it
+    // and calling z80_check_interrupt() again sees the same boundary.
+    // A mode 0 prefix byte handed over here is not the end of the
+    // response: no move, no test -- the follow-on step ends with the
+    // normal check.
+    if (z->pending_prefix == Z80_PREFIX_NONE) {
+      z->int_sample_point = z->t_counter - 1;
+      if (!z->int_check_by_host && z->nmi_pending)
+        acknowledge_interrupts(z);
+    }
     return;
   }
 }
